@@ -4,6 +4,11 @@ All notable changes to `journelly-to-denote-journal` are documented in this file
 
 The format follows [Keep a Changelog](https://keepachangelog.com/), and this project uses [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+- Agent skill configuration in `AGENTS.md` and `docs/agents/`: GitHub issue tracker, default triage labels, and single-context domain docs.
+
 ## [0.1.0] - 2026-12-06
 
 ### Added

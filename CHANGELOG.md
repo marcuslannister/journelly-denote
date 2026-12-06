@@ -6,8 +6,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/), and this pro
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-06
+
 ### Added
-- Agent skill configuration in `AGENTS.md` and `docs/agents/`: GitHub issue tracker, default triage labels, and single-context domain docs.
+- Automatic conversion of bare `http://` and `https://` Web Links (standalone and inline) into Org `[[url][title]]` links during sync and preview, fetching HTML `<title>` (with `og:title` fallback), decoding UTF-8 and GB18030/GBK charsets and HTML entities, sanitizing Org brackets, and skipping Asset Links, existing Org `[[...]]` links, `#+begin_src`/`#+begin_example` blocks, and Org verbatim spans.
+- Per-run Web Link title caching and failure warnings in the sync and preview report buffers (`*Journelly -> Denote Journal Sync*` / `*Journelly -> Denote Journal Preview*`) while leaving failed URLs bare.
+- Customization options `journelly-to-denote-journal-convert-links` (default `t`) and `journelly-to-denote-journal-link-title-timeout` (default `5` seconds).
+- Org-link-aware same-day body deduplication so manually saved `[[url][title]]` entries deduplicate matching bare Web Links without fetching.
+- Full-scan dry-run command `M-x journelly-to-denote-journal-preview-all`, mirroring `journelly-to-denote-journal-sync-all` without requiring `C-u`.
+- Backfill commands `M-x journelly-to-denote-journal-preview-existing-links` and `M-x journelly-to-denote-journal-convert-existing-links` to preview and convert bare Web Links inside already-synced `:JOURNELLY_ID:` entries in existing Denote Journal files.
+- Domain glossary in `GLOSSARY.md`, plus agent skill configuration in `AGENTS.md` and `docs/agents/`.
 
 ## [0.1.0] - 2026-12-06
 

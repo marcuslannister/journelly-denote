@@ -17,7 +17,26 @@ Incrementally sync entries from a [Journelly](https://journelly.com) (`Journelly
 - `denote` and `denote-journal`
 - Optional image resizer: ImageMagick (`magick` or `convert`) or macOS `sips`
 
-## Configuration
+## Installation
+
+### From a release tarball (`v0.1.0`)
+
+Download `journelly-to-denote-journal-0.1.0.tar` from the GitHub Releases page and install it in Emacs:
+
+```elisp
+M-x package-install-file RET /path/to/journelly-to-denote-journal-0.1.0.tar RET
+```
+
+### With `package-vc-install` (Emacs 29+)
+
+```elisp
+(package-vc-install
+ '(journelly-to-denote-journal
+   :url "https://github.com/marcuslannister/journelly-to-denote-journal.git"
+   :rev "v0.1.0"))
+```
+
+### From a local checkout
 
 ```elisp
 (use-package journelly-to-denote-journal
@@ -31,6 +50,10 @@ Incrementally sync entries from a [Journelly](https://journelly.com) (`Journelly
   (journelly-to-denote-journal-image-max-width 700)
   (journelly-to-denote-journal-metadata-style 'properties))
 ```
+
+## Changelog
+
+See [CHANGELOG.md](CHANGELOG.md).
 
 ## Commands
 

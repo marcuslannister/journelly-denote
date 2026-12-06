@@ -418,5 +418,374 @@
                          1)))))
       (delete-directory tmp t))))
 
+(defun journelly-to-denote-journal-test--http-buffer (status content-type raw-body)
+  "Create an unibyte buffer mimicking `url-retrieve-synchronously' output.
+When CONTENT-TYPE is nil, omit the `Content-Type' header."
+  (let ((buf (generate-new-buffer " *test-http*")))
+    (with-current-buffer buf
+      (set-buffer-multibyte nil)
+      (insert (format "HTTP/1.1 %s\r\n" status))
+      (when content-type
+        (insert (format "Content-Type: %s\r\n" content-type)))
+      (insert "\r\n")
+      (insert raw-body))
+    buf))
+
+(ert-deftest journelly-to-denote-journal-test-format-standalone-web-link ()
+  "Standalone Web Link becomes `[[url][title]]' on heading, and toggle disables it."
+  (let* ((url "https://example.com/page")
+         (html (encode-coding-string
+                "<!DOCTYPE html><head><title>示例中文标题</title></head>"
+                'utf-8))
+         (entry (journelly-to-denote-journal--make-entry
+                 :id "2026-12-06T07:36"
+                 :date "2026-12-06"
+                 :time "07:36"
+                 :body url
+                 :assets nil)))
+    (cl-letf (((symbol-function 'url-retrieve-synchronously)
+               (lambda (req-url &rest _)
+                 (when (equal req-url url)
+                   (journelly-to-denote-journal-test--http-buffer
+                    "200 OK" "text/html;charset=utf-8" html)))))
+      (let ((journelly-to-denote-journal-convert-links t))
+        (let ((out (journelly-to-denote-journal-format-entry entry nil)))
+          (should (string-prefix-p
+                   (concat "* 07:36 [[" url "][示例中文标题]]\n:PROPERTIES:\n")
+                   out))))
+      (let ((journelly-to-denote-journal-convert-links nil))
+        (let ((out (journelly-to-denote-journal-format-entry entry nil)))
+          (should (string-prefix-p (concat "* 07:36 " url "\n:PROPERTIES:\n") out)))))))
+
+(ert-deftest journelly-to-denote-journal-test-format-inline-and-protected-web-links ()
+  "Convert inline Web Links with clean boundaries; skip Org links, blocks, verbatim."
+  (let* ((fetched nil)
+         (titles '(("https://example.com/a" . "Alpha")
+                   ("https://example.com/b" . "Beta")
+                   ("https://example.com/c" . "Gamma")
+                   ("https://example.com/d" . "Delta")
+                   ("https://en.wikipedia.org/wiki/Foo_(bar)" . "Foo (bar)")))
+         (body (concat
+                "See https://example.com/a.\n"
+                "看这里 https://example.com/b，很有意思\n"
+                "引用“https://example.com/c”：说明\n"
+                "参考 https://example.com/d——说明\n"
+                "Ref (https://en.wikipedia.org/wiki/Foo_(bar))\n"
+                "Already [[https://example.com/org][Keep]], [[https://example.com/org2]], and [[https://example.com/esc\\[1\\]][Escaped]]\n"
+                "Code ~https://example.com/tilde~ and =https://example.com/eq=\n"
+                "Run =KEY=val https://example.com/in-eq= and ~a~b https://example.com/in-tilde~ now\n"
+                "#+begin_src text\n"
+                "https://example.com/in-src\n"
+                "#+end_src\n"
+                "#+begin_example\n"
+                "https://example.com/in-example\n"
+                "#+end_example\n"
+                "[[file:Journelly.org.assets/images/A.jpeg]]"))
+         (entry (journelly-to-denote-journal--make-entry
+                 :id "2026-12-06T08:00"
+                 :date "2026-12-06"
+                 :time "08:00"
+                 :body body
+                 :assets '("Journelly.org.assets/images/A.jpeg"))))
+    (cl-letf (((symbol-function 'url-retrieve-synchronously)
+               (lambda (req-url &rest _)
+                 (push req-url fetched)
+                 (when-let* ((title (cdr (assoc req-url titles))))
+                   (journelly-to-denote-journal-test--http-buffer
+                    "200 OK" "text/html; charset=utf-8"
+                    (encode-coding-string (format "<title>%s</title>" title) 'utf-8))))))
+      (let ((out (journelly-to-denote-journal-format-entry
+                  entry '("Journelly.org.assets/images/A.jpeg"))))
+        (should (string-search "* 08:00 See [[https://example.com/a][Alpha]].\n" out))
+        (should (string-search "看这里 [[https://example.com/b][Beta]]，很有意思\n" out))
+        (should (string-search "引用“[[https://example.com/c][Gamma]]”：说明\n" out))
+        (should (string-search "参考 [[https://example.com/d][Delta]]——说明\n" out))
+        (should (string-search "Ref ([[https://en.wikipedia.org/wiki/Foo_(bar)][Foo (bar)]])\n" out))
+        (should (string-search "Already [[https://example.com/org][Keep]], [[https://example.com/org2]], and [[https://example.com/esc\\[1\\]][Escaped]]\n" out))
+        (should (string-search "Code ~https://example.com/tilde~ and =https://example.com/eq=\n" out))
+        (should (string-search "Run =KEY=val https://example.com/in-eq= and ~a~b https://example.com/in-tilde~ now\n" out))
+        (should (string-search "#+begin_src text\nhttps://example.com/in-src\n#+end_src\n" out))
+        (should (string-search "#+begin_example\nhttps://example.com/in-example\n#+end_example\n" out))
+        (should (string-search "[[file:attachments/A.jpeg]]" out))
+        (should (equal (sort (copy-sequence fetched) #'string<)
+                       '("https://en.wikipedia.org/wiki/Foo_(bar)"
+                         "https://example.com/a"
+                         "https://example.com/b"
+                         "https://example.com/c"
+                         "https://example.com/d")))))))
+
+(ert-deftest journelly-to-denote-journal-test-format-html-charset-og-entities-and-validation ()
+  "Decode GB18030 meta charset, og:title fallback, entities, brackets; reject 404/non-HTML."
+  (let* ((gbk-url "https://example.com/gbk")
+         (og-url "https://example.com/og")
+         (err-url "https://example.com/missing")
+         (pdf-url "https://example.com/file.pdf")
+         (noct-url "https://example.com/no-content-type")
+         (gbk-bytes (encode-coding-string
+                     "<html><head><meta charset=\"gbk\"><title>中文编码测试</title></head></html>"
+                     'chinese-gb18030))
+         (og-bytes (encode-coding-string
+                    (concat "<html><head><title>   </title>"
+                            "<meta property=\"og:title\" content=\"It&apos;s &Eacute; &amp; &Ouml; &#x2014; &unknown; [Draft]\n  v2\">"
+                            "</head></html>")
+                    'utf-8))
+         (entry (journelly-to-denote-journal--make-entry
+                 :id "2026-12-06T08:30"
+                 :date "2026-12-06"
+                 :time "08:30"
+                 :body (string-join (list gbk-url og-url err-url pdf-url noct-url) "\n")
+                 :assets nil)))
+    (cl-letf (((symbol-function 'url-retrieve-synchronously)
+               (lambda (req-url &rest _)
+                 (pcase req-url
+                   ((pred (equal gbk-url))
+                    (journelly-to-denote-journal-test--http-buffer
+                     "200 OK" "text/html" gbk-bytes))
+                   ((pred (equal og-url))
+                    (journelly-to-denote-journal-test--http-buffer
+                     "200 OK" "text/html; charset=utf-8" og-bytes))
+                   ((pred (equal err-url))
+                    (journelly-to-denote-journal-test--http-buffer
+                     "404 Not Found" "text/html; charset=utf-8"
+                     (encode-coding-string "<title>404 Not Found</title>" 'utf-8)))
+                   ((pred (equal pdf-url))
+                    (journelly-to-denote-journal-test--http-buffer
+                     "200 OK" "application/pdf"
+                     (encode-coding-string "%PDF-1.4 <title>Fake</title>" 'utf-8)))
+                   ((pred (equal noct-url))
+                    (journelly-to-denote-journal-test--http-buffer
+                     "200 OK" nil
+                     (encode-coding-string "<title>No Header</title>" 'utf-8)))))))
+      (let ((out (journelly-to-denote-journal-format-entry entry nil)))
+        (should (string-search (format "[[%s][中文编码测试]]" gbk-url) out))
+        (should (string-search (format "[[%s][It's É & Ö — &unknown; {Draft} v2]]" og-url) out))
+        (should (string-search (concat "\n" err-url "\n") out))
+        (should (string-search (concat "\n" pdf-url "\n") out))
+        (should (string-search (concat "\n" noct-url) out))
+        (should-not (string-search "404 Not Found" out))
+        (should-not (string-search "Fake" out))
+        (should-not (string-search "No Header" out))))))
+
+(ert-deftest journelly-to-denote-journal-test-sync-and-preview-web-links-cache-and-warnings ()
+  "Preview and sync convert Web Links, cache per run, warn on failure, and skip on resync."
+  (let* ((tmp (make-temp-file "journelly-links-" t))
+         (src-file (expand-file-name "Journelly.org" tmp))
+         (journal-dir (expand-file-name "journal/" tmp))
+         (ok-url "https://example.com/ok")
+         (fail-url "https://example.com/fail")
+         (fetch-counts (make-hash-table :test #'equal))
+         (shown-buffers nil))
+    (unwind-protect
+        (progn
+          (make-directory journal-dir t)
+          (with-temp-file src-file
+            (insert (format "* [2026-12-06 Sun 10:00] @ -\n%s\n" fail-url)
+                    (format "* [2026-12-06 Sun 09:30] @ -\nAgain %s\n" ok-url)
+                    (format "* [2026-12-06 Sun 09:00] @ -\n%s\n" ok-url)))
+          (let ((journelly-to-denote-journal-source-file src-file)
+                (journelly-to-denote-journal-image-max-width nil)
+                (journelly-to-denote-journal-convert-links t)
+                (denote-directory journal-dir)
+                (denote-journal-directory journal-dir)
+                (denote-journal-keyword "journal")
+                (denote-journal-title-format "")
+                (denote-file-type 'org))
+            (cl-letf (((symbol-function 'url-retrieve-synchronously)
+                       (lambda (req-url &rest _)
+                         (puthash req-url (1+ (gethash req-url fetch-counts 0)) fetch-counts)
+                         (if (equal req-url ok-url)
+                             (journelly-to-denote-journal-test--http-buffer
+                              "200 OK" "text/html; charset=utf-8"
+                              (encode-coding-string "<title>Good Page</title>" 'utf-8))
+                           nil)))
+                      ((symbol-function 'display-buffer)
+                       (lambda (buf &rest _)
+                         (push (buffer-name buf) shown-buffers)
+                         nil)))
+              ;; Preview fetches once per unique URL, formats Web Link, and records failure warning.
+              (let ((prev (journelly-to-denote-journal-preview)))
+                (should (= (gethash ok-url fetch-counts 0) 1))
+                (should (= (gethash fail-url fetch-counts 0) 1))
+                (should (= (length (journelly-to-denote-journal-report-warnings prev)) 1))
+                (should (string-search fail-url
+                                       (car (journelly-to-denote-journal-report-warnings prev))))
+                (with-current-buffer "*Journelly -> Denote Journal Preview*"
+                  (should (string-search (format "[[%s][Good Page]]" ok-url) (buffer-string)))
+                  (should (string-search "Warnings:" (buffer-string)))))
+
+              ;; Sync converts, caches per run, writes files, and opens sync warning buffer.
+              (clrhash fetch-counts)
+              (setq shown-buffers nil)
+              (let ((synced (journelly-to-denote-journal-sync)))
+                (should (= (journelly-to-denote-journal-report-added-count synced) 3))
+                (should (= (gethash ok-url fetch-counts 0) 1))
+                (should (= (gethash fail-url fetch-counts 0) 1))
+                (should (= (length (journelly-to-denote-journal-report-warnings synced)) 1))
+                (should (member "*Journelly -> Denote Journal Sync*" shown-buffers))
+                (let* ((files (directory-files journal-dir t "^20261206T.*__journal\\.org\\'"))
+                       (disk (with-temp-buffer
+                               (insert-file-contents (car files))
+                               (buffer-string))))
+                  (should (string-search (format "* 09:00 [[%s][Good Page]]\n" ok-url) disk))
+                  (should (string-search (format "* 09:30 Again [[%s][Good Page]]\n" ok-url) disk))
+                  (should (string-search (format "* 10:00 %s\n" fail-url) disk))))
+
+              ;; Re-sync skips already-synced entries with zero network fetches.
+              (clrhash fetch-counts)
+              (let ((again (journelly-to-denote-journal-sync)))
+                (should (= (journelly-to-denote-journal-report-added-count again) 0))
+                (should (= (hash-table-count fetch-counts) 0))))))
+      (dolist (name '("*Journelly -> Denote Journal Preview*"
+                      "*Journelly -> Denote Journal Sync*"))
+        (when-let* ((b (get-buffer name))) (kill-buffer b)))
+      (delete-directory tmp t))))
+
+(ert-deftest journelly-to-denote-journal-test-sync-body-dedup-unwraps-org-web-links ()
+  "Existing Org `[[url][title]]' entries deduplicate bare Web Links without fetching."
+  (let* ((tmp (make-temp-file "journelly-dedup-link-" t))
+         (src-file (expand-file-name "Journelly.org" tmp))
+         (journal-dir (expand-file-name "journal/" tmp))
+         (day-file (expand-file-name "20261206T090000__journal.org" journal-dir))
+         (fetched 0))
+    (unwind-protect
+        (progn
+          (make-directory journal-dir t)
+          (with-temp-file day-file
+            (insert "#+title:\n#+filetags:   :journal:\n\n"
+                    "* 09:00 [[https://example.com/saved][Manually Saved Title]]\n"
+                    "* 10:00 Read [[https://example.com/post][Some Post]] today.\n"
+                    "* 11:00 [[https://example.com/org][Keep]]\n"))
+          (with-temp-file src-file
+            (insert "* [2026-12-06 Sun 11:05] @ -\n[[https://example.com/org][Keep]]\n"
+                    "* [2026-12-06 Sun 10:05] @ -\nRead https://example.com/post today.\n"
+                    "* [2026-12-06 Sun 09:05] @ -\nhttps://example.com/saved\n"))
+          (let ((journelly-to-denote-journal-source-file src-file)
+                (journelly-to-denote-journal-image-max-width nil)
+                (journelly-to-denote-journal-convert-links t)
+                (denote-directory journal-dir)
+                (denote-journal-directory journal-dir)
+                (denote-journal-keyword "journal")
+                (denote-journal-title-format "")
+                (denote-file-type 'org))
+            (cl-letf (((symbol-function 'url-retrieve-synchronously)
+                       (lambda (&rest _)
+                         (setq fetched (1+ fetched))
+                         nil)))
+              (let ((rep (journelly-to-denote-journal-sync)))
+                (should (= (journelly-to-denote-journal-report-added-count rep) 0))
+                (should (= (journelly-to-denote-journal-report-skipped-body-count rep) 3))
+                (should (= fetched 0))))))
+      (delete-directory tmp t))))
+
+(ert-deftest journelly-to-denote-journal-test-preview-all-scans-past-synced-id ()
+  "Preview-all inspects entries older than the first synced ID without writing."
+  (let* ((tmp (make-temp-file "journelly-prevall-" t))
+         (src-file (expand-file-name "Journelly.org" tmp))
+         (journal-dir (expand-file-name "journal/" tmp))
+         (day6 (expand-file-name "20261206T100000__journal.org" journal-dir)))
+    (unwind-protect
+        (progn
+          (make-directory journal-dir t)
+          (with-temp-file day6
+            (insert "#+title:\n#+filetags:   :journal:\n\n"
+                    "* 10:00 Already synced\n"
+                    ":PROPERTIES:\n:JOURNELLY_ID: 2026-12-06T10:00\n:END:\n"))
+          (with-temp-file src-file
+            (insert "* [2026-12-06 Sun 10:00] @ -\nAlready synced\n"
+                    "* [2026-12-04 Fri 09:00] @ -\nBackdated entry\n"))
+          (let ((journelly-to-denote-journal-source-file src-file)
+                (journelly-to-denote-journal-image-max-width nil)
+                (denote-directory journal-dir)
+                (denote-journal-directory journal-dir)
+                (denote-journal-keyword "journal")
+                (denote-journal-title-format "")
+                (denote-file-type 'org))
+            (cl-letf (((symbol-function 'display-buffer) (lambda (&rest _) nil)))
+              (let ((rep (journelly-to-denote-journal-preview-all)))
+                (should (journelly-to-denote-journal-report-dry-run rep))
+                (should (journelly-to-denote-journal-report-full-scan rep))
+                (should (= (journelly-to-denote-journal-report-checked-entries rep) 2))
+                (should (= (journelly-to-denote-journal-report-added-count rep) 1))
+                (should (= (length (directory-files journal-dir nil "__journal\\.org\\'")) 1))))))
+      (when-let* ((b (get-buffer "*Journelly -> Denote Journal Preview*")))
+        (kill-buffer b))
+      (delete-directory tmp t))))
+
+(ert-deftest journelly-to-denote-journal-test-convert-existing-links ()
+  "Backfill bare Web Links only in `:JOURNELLY_ID:' entries; support dry-run and warnings."
+  (let* ((tmp (make-temp-file "journelly-backfill-" t))
+         (journal-dir (expand-file-name "journal/" tmp))
+         (day-file (expand-file-name "20261206T090000__journal.org" journal-dir))
+         (ok-url "https://example.com/ok")
+         (body-url "https://example.com/body")
+         (fail-url "https://example.com/fail")
+         (manual-url "https://example.com/manual")
+         (fetched nil)
+         (shown nil))
+    (unwind-protect
+        (progn
+          (make-directory journal-dir t)
+          (with-temp-file day-file
+            (insert "#+title:\n#+filetags:   :journal:\n\n"
+                    (format "* 08:00 %s\n" manual-url)
+                    (format "* 09:00 %s :reading:\n:PROPERTIES:\n:JOURNELLY_ID: 2026-12-06T09:00\n:SOURCE_URL: https://example.com/in-prop\n:END:\nSee %s.\n#+begin_src text\nhttps://example.com/in-src\n#+end_src\n"
+                            ok-url body-url)
+                    (format "* 10:00 %s\n:PROPERTIES:\n:JOURNELLY_ID: 2026-12-06T10:00\n:END:\n"
+                            fail-url)))
+          (let ((denote-directory journal-dir)
+                (denote-journal-directory journal-dir)
+                (denote-journal-keyword "journal")
+                (denote-file-type 'org)
+                (journelly-to-denote-journal-convert-links nil))
+            (cl-letf (((symbol-function 'url-retrieve-synchronously)
+                       (lambda (req-url &rest _)
+                         (push req-url fetched)
+                         (pcase req-url
+                           ((pred (equal ok-url))
+                            (journelly-to-denote-journal-test--http-buffer
+                             "200 OK" "text/html; charset=utf-8"
+                             (encode-coding-string "<title>Heading Link</title>" 'utf-8)))
+                           ((pred (equal body-url))
+                            (journelly-to-denote-journal-test--http-buffer
+                             "200 OK" "text/html; charset=utf-8"
+                             (encode-coding-string "<title>Body Link</title>" 'utf-8)))
+                           (_ nil))))
+                      ((symbol-function 'display-buffer)
+                       (lambda (buf &rest _)
+                         (push (buffer-name buf) shown)
+                         nil)))
+              ;; Dry-run previews updates without modifying disk or fetching manual/prop/src URLs.
+              (let ((dry (journelly-to-denote-journal-preview-existing-links)))
+                (should (= (plist-get dry :files-updated) 1))
+                (should (= (plist-get dry :entries-updated) 1))
+                (should (= (length (plist-get dry :warnings)) 1))
+                (should (member "*Journelly -> Denote Journal Convert Links*" shown))
+                (should (equal (sort (copy-sequence fetched) #'string<)
+                               (list body-url fail-url ok-url)))
+                (let ((disk (with-temp-buffer
+                              (insert-file-contents day-file)
+                              (buffer-string))))
+                  (should (string-search (format "* 09:00 %s :reading:\n" ok-url) disk))))
+
+              ;; Real run rewrites only `:JOURNELLY_ID:' entry and opens warning buffer.
+              (setq fetched nil shown nil)
+              (let ((res (journelly-to-denote-journal-convert-existing-links nil)))
+                (should (= (plist-get res :files-updated) 1))
+                (should (= (plist-get res :entries-updated) 1))
+                (should (= (length (plist-get res :warnings)) 1))
+                (should (member "*Journelly -> Denote Journal Convert Links*" shown))
+                (let ((disk (with-temp-buffer
+                              (insert-file-contents day-file)
+                              (buffer-string))))
+                  (should (string-search (format "* 08:00 %s\n" manual-url) disk))
+                  (should (string-search (format "* 09:00 [[%s][Heading Link]] :reading:\n" ok-url) disk))
+                  (should (string-search ":SOURCE_URL: https://example.com/in-prop\n" disk))
+                  (should (string-search (format "See [[%s][Body Link]].\n" body-url) disk))
+                  (should (string-search "#+begin_src text\nhttps://example.com/in-src\n#+end_src\n" disk))
+                  (should (string-search (format "* 10:00 %s\n" fail-url) disk)))))))
+      (when-let* ((b (get-buffer "*Journelly -> Denote Journal Convert Links*")))
+        (kill-buffer b))
+      (delete-directory tmp t))))
+
 (provide 'journelly-to-denote-journal-test)
 ;;; journelly-to-denote-journal-test.el ends here

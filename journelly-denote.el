@@ -1437,10 +1437,24 @@ blocks) via optional precomputed ID-INDEX."
         'body)
        (t nil)))))
 
+(defun journelly-denote--blocks-sorted-p (blocks)
+  "Return non-nil if BLOCKS are in non-decreasing chronological order."
+  (let ((prev -1)
+        (sorted t))
+    (dolist (blk blocks)
+      (let ((m (plist-get blk :minutes)))
+        (when (< m prev)
+          (setq sorted nil))
+        (setq prev m)))
+    sorted))
+
 (defun journelly-denote-merge-org-text (existing-text new-items)
   "Insert NEW-ITEMS chronologically into Denote Journal Org EXISTING-TEXT.
-NEW-ITEMS is a list of (HHMM . FORMATTED-ENTRY-STRING).  Preserves the file
-header and every untouched block byte-for-byte."
+NEW-ITEMS is a list of (HHMM . FORMATTED-ENTRY-STRING).  When existing headings
+are already sorted, inserts at exact byte offsets to preserve the header,
+separators, and every untouched block verbatim.  When existing headings are
+unsorted, sorts all entries chronologically while keeping the verbatim header
+prefix and each existing block's raw text (including trailing spaces) intact."
   (if (null new-items)
       existing-text
     (let* ((scanned (journelly-denote--scan-org-journal-blocks existing-text))
@@ -1457,17 +1471,19 @@ header and every untouched block byte-for-byte."
                     (if (/= (nth 0 a) (nth 0 b))
                         (< (nth 0 a) (nth 0 b))
                       (< (nth 1 a) (nth 1 b))))))
-      (if (null blocks)
-          (let ((body (mapconcat (lambda (x) (nth 2 x)) indexed "\n")))
-            (cond
-             ((string-empty-p existing-text)
-              (concat body "\n"))
-             ((string-suffix-p "\n\n" existing-text)
-              (concat existing-text body "\n"))
-             ((string-suffix-p "\n" existing-text)
-              (concat existing-text "\n" body "\n"))
-             (t
-              (concat existing-text "\n\n" body "\n"))))
+      (cond
+       ((null blocks)
+        (let ((body (mapconcat (lambda (x) (nth 2 x)) indexed "\n")))
+          (cond
+           ((string-empty-p existing-text)
+            (concat body "\n"))
+           ((string-suffix-p "\n\n" existing-text)
+            (concat existing-text body "\n"))
+           ((string-suffix-p "\n" existing-text)
+            (concat existing-text "\n" body "\n"))
+           (t
+            (concat existing-text "\n\n" body "\n")))))
+       ((journelly-denote--blocks-sorted-p blocks)
         (let ((groups (make-hash-table :test #'eql))
               (len (length existing-text))
               (replacements nil))
@@ -1489,7 +1505,27 @@ header and every untouched block byte-for-byte."
                        (concat joined "\n"))))
                (push (list pos pos insert-str) replacements)))
            groups)
-          (journelly-denote--replace-block-ranges existing-text replacements))))))
+          (journelly-denote--replace-block-ranges existing-text replacements)))
+       (t
+        (let ((header-prefix (substring existing-text 0 (plist-get scanned :header-end)))
+              (combined nil)
+              (eidx 0))
+          (dolist (blk blocks)
+            (push (list (plist-get blk :minutes) 0 eidx (plist-get blk :text))
+                  combined)
+            (setq eidx (1+ eidx)))
+          (dolist (item indexed)
+            (push (list (nth 0 item) 1 (nth 1 item) (nth 2 item)) combined))
+          (setq combined
+                (sort combined
+                      (lambda (a b)
+                        (cond
+                         ((/= (nth 0 a) (nth 0 b)) (< (nth 0 a) (nth 0 b)))
+                         ((/= (nth 1 a) (nth 1 b)) (< (nth 1 a) (nth 1 b)))
+                         (t (< (nth 2 a) (nth 2 b)))))))
+          (concat header-prefix
+                  (mapconcat (lambda (x) (nth 3 x)) combined "\n")
+                  "\n")))))))
 
 ;;;; Denote Journal lookup and writing
 

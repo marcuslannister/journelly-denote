@@ -2109,5 +2109,61 @@ Deleted Journelly Entries and removed attachments stay intact on disk."
                 (should (null (journelly-denote-report-stopped-at-id rep)))))))
       (delete-directory tmp t))))
 
+(ert-deftest journelly-denote-test-merge-unsorted-existing-headings-chronological-and-verbatim ()
+  "Adding a Journelly Entry sorts unsorted existing headings chronologically while preserving whitespace."
+  (let* ((tmp (make-temp-file "journelly-uoe-unsorted-" t))
+         (src-file (expand-file-name "Journelly.org" tmp))
+         (journal-dir (expand-file-name "journal/" tmp))
+         (day5 (expand-file-name "20261205T080000__journal.org" journal-dir))
+         (day6 (expand-file-name "20261206T080000__journal.org" journal-dir)))
+    (unwind-protect
+        (progn
+          (make-directory journal-dir t)
+          ;; Day 5: reverse-ordered timed headings (12:00 then 08:00) with trailing spaces.
+          (with-temp-file day5
+            (insert "#+title:  \n#+filetags:   :journal:\n\n\n"
+                    "* 12:00 Afternoon note  \n"
+                    "Body line  \n"
+                    "* 08:00 Morning note  \n"))
+          ;; Day 6: untimed heading before timed heading (Tasks then 08:00) with trailing spaces.
+          (with-temp-file day6
+            (insert "#+title:\n#+filetags:   :journal:\n\n"
+                    "* Tasks  \n"
+                    "- Buy milk  \n"
+                    "* 08:00 Early note  \n"))
+          (with-temp-file src-file
+            (insert "* [2026-12-06 Sun 10:00] @ -\nDay six midday\n"
+                    "* [2026-12-05 Sat 10:00] @ -\nDay five midday\n"))
+          (let ((journelly-denote-source-file src-file)
+                (journelly-denote-image-max-width nil)
+                (journelly-denote-convert-links nil)
+                (denote-directory journal-dir)
+                (denote-journal-directory journal-dir)
+                (denote-journal-keyword "journal")
+                (denote-journal-title-format "")
+                (denote-file-type 'org))
+            (cl-letf (((symbol-function 'current-time)
+                       (lambda () (journelly-denote-test--time 2026 12 7))))
+              (let ((rep (journelly-denote-sync-all)))
+                (should (= (journelly-denote-report-added-count rep) 2)))
+              ;; Day 5 must be ordered 08:00, 10:00, 12:00 with header & block trailing spaces intact.
+              (let ((d5 (with-temp-buffer (insert-file-contents day5) (buffer-string))))
+                (should (string-prefix-p "#+title:  \n#+filetags:   :journal:\n\n\n" d5))
+                (should (string-search "* 08:00 Morning note  \n" d5))
+                (should (string-search "* 12:00 Afternoon note  \nBody line  \n" d5))
+                (should (< (string-search "* 08:00 Morning note  " d5)
+                           (string-search "* 10:00 Day five midday" d5)))
+                (should (< (string-search "* 10:00 Day five midday" d5)
+                           (string-search "* 12:00 Afternoon note  " d5))))
+              ;; Day 6 must be ordered 08:00, 10:00, Tasks with trailing spaces intact.
+              (let ((d6 (with-temp-buffer (insert-file-contents day6) (buffer-string))))
+                (should (string-search "* 08:00 Early note  \n" d6))
+                (should (string-search "* Tasks  \n- Buy milk  \n" d6))
+                (should (< (string-search "* 08:00 Early note  " d6)
+                           (string-search "* 10:00 Day six midday" d6)))
+                (should (< (string-search "* 10:00 Day six midday" d6)
+                           (string-search "* Tasks  " d6)))))))
+      (delete-directory tmp t))))
+
 (provide 'journelly-denote-test)
 ;;; journelly-denote-test.el ends here

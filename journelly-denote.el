@@ -191,6 +191,15 @@ re-check only today's entries during incremental sync; use
 (defconst journelly-denote--hash-length 16
   "Number of hex characters kept for truncated SHA-1 entry fingerprints.")
 
+(defconst journelly-denote--prop-id "JOURNELLY_ID"
+  "Org property name storing the deterministic Journelly entry identifier.")
+
+(defconst journelly-denote--prop-source-hash "JOURNELLY_SOURCE_HASH"
+  "Org property name storing the Journelly Entry source fingerprint.")
+
+(defconst journelly-denote--prop-synced-hash "JOURNELLY_SYNCED_HASH"
+  "Org property name storing the rendered Synced Entry fingerprint.")
+
 (cl-defstruct (journelly-denote-entry
                (:constructor journelly-denote--make-entry))
   "Parsed entry from `Journelly.org'."
@@ -481,6 +490,12 @@ Return a plist (:status STATUS :warning STRING-OR-NIL) where STATUS is one of
 (defvar journelly-denote--active-web-link-state nil
   "Per-run `journelly-denote--web-link-state' bound during sync/preview.")
 
+(defvar journelly-denote--entry-web-link-titles nil
+  "Per-entry hash table of saved `URL -> TITLE' pairs during in-place update.
+Checked before `journelly-denote--active-web-link-state' so an updated Synced
+Entry keeps its own saved Web Link titles even if another entry fetched the
+same URL earlier in the run.")
+
 (defconst journelly-denote--web-link-scan-regexp
   (concat "\\(?1:\\[\\[\\(?:\\\\[][]\\|[^][\n]\\)+\\]\\(?:\\[[^]\n]*\\]\\)?\\]\\)"
           "\\|\\(?2:[~=]\\)"
@@ -696,21 +711,23 @@ success, or nil with a human-readable FAILURE-REASON string on failure."
           (kill-buffer buf))))))
 
 (defun journelly-denote--resolve-web-link-title (url)
-  "Resolve title for URL using the per-run cache and warning accumulator."
-  (let* ((state journelly-denote--active-web-link-state)
-         (cache (and state (journelly-denote--web-link-state-cache state)))
-         (cached (and cache (gethash url cache :miss)))
-         (res (if (and cache (not (eq cached :miss)))
-                  cached
-                (let ((fetched (journelly-denote--fetch-web-link-title url)))
-                  (when state
-                    (puthash url fetched cache)
-                    (when (null (car fetched))
-                      (push (format "Failed to fetch title for %s (%s); kept bare URL"
-                                    url (or (cdr fetched) "unknown error"))
-                            (journelly-denote--web-link-state-warnings state))))
-                  fetched))))
-    (car res)))
+  "Resolve title for URL using per-entry saved titles, then per-run cache."
+  (or (and journelly-denote--entry-web-link-titles
+           (gethash url journelly-denote--entry-web-link-titles))
+      (let* ((state journelly-denote--active-web-link-state)
+             (cache (and state (journelly-denote--web-link-state-cache state)))
+             (cached (and cache (gethash url cache :miss)))
+             (res (if (and cache (not (eq cached :miss)))
+                      cached
+                    (let ((fetched (journelly-denote--fetch-web-link-title url)))
+                      (when state
+                        (puthash url fetched cache)
+                        (when (null (car fetched))
+                          (push (format "Failed to fetch title for %s (%s); kept bare URL"
+                                        url (or (cdr fetched) "unknown error"))
+                                (journelly-denote--web-link-state-warnings state))))
+                      fetched))))
+        (car res))))
 
 (defun journelly-denote--rewrite-web-links-in-line (line)
   "Convert bare Web Links in LINE while skipping Org links and verbatim spans."
@@ -751,31 +768,71 @@ success, or nil with a human-readable FAILURE-REASON string on failure."
       (push (substring line pos) out))
     (apply #'concat (nreverse out))))
 
-(defun journelly-denote--seed-web-link-cache-from-block (block)
-  "Seed per-run Web Link cache from existing `[[url][title]]' links in BLOCK.
-Ignores `:PROPERTIES:' drawers and `#+begin_src'/`#+begin_example' blocks."
-  (when-let* ((state journelly-denote--active-web-link-state)
-              (cache (journelly-denote--web-link-state-cache state)))
-    (let* ((parts (journelly-denote--block-drawer-parts block))
-           (text (if parts
-                     (concat (plist-get parts :heading) "\n" (plist-get parts :body))
-                   block)))
-      (journelly-denote--map-lines-outside-blocks
-       text
-       (lambda (line)
-         (let ((pos 0))
-           (while (string-match
-                   "\\[\\[\\(https?://\\(?:\\\\[][]\\|[^][\n]\\)+\\)\\]\\[\\([^]\n]+\\)\\]\\]"
-                   line pos)
-             (let* ((raw-url (match-string 1 line))
-                    (title (match-string 2 line))
-                    (next-pos (match-end 0))
-                    (url (replace-regexp-in-string "\\\\\\([][]\\)" "\\1" raw-url))
-                    (existing (gethash url cache :miss)))
-               (when (or (eq existing :miss) (null (car existing)))
-                 (puthash url (cons title nil) cache))
-               (setq pos next-pos))))
-         line)))))
+(defun journelly-denote--extract-bare-web-link-urls (text)
+  "Return unique bare `http(s)://' Web Link URLs in TEXT outside code/verbatim."
+  (let ((urls nil))
+    (journelly-denote--map-lines-outside-blocks
+     text
+     (lambda (line)
+       (let ((pos 0)
+             (len (length line)))
+         (while (and (< pos len)
+                     (string-match journelly-denote--web-link-scan-regexp line pos))
+           (let ((mstart (match-beginning 0))
+                 (mend (match-end 0))
+                 (delim-match (match-string 2 line))
+                 (raw-url (match-string 3 line)))
+             (cond
+              (raw-url
+               (let ((url (car (journelly-denote--split-url-trailing raw-url))))
+                 (unless (member url urls)
+                   (push url urls)))
+               (setq pos mend))
+              (delim-match
+               (setq pos (or (journelly-denote--match-org-verbatim-end line mstart)
+                             mend)))
+              (t
+               (setq pos mend))))))
+       line))
+    (nreverse urls)))
+
+(defun journelly-denote--extract-block-web-link-titles (block)
+  "Return a hash table of `URL -> TITLE' from existing `[[url][title]]' in BLOCK.
+Ignores `:PROPERTIES:' drawers, verbatim spans, and code/example blocks."
+  (let* ((table (make-hash-table :test #'equal))
+         (parts (journelly-denote--block-drawer-parts block))
+         (text (if parts
+                   (concat (plist-get parts :heading) "\n" (plist-get parts :body))
+                 block)))
+    (journelly-denote--map-lines-outside-blocks
+     text
+     (lambda (line)
+       (let ((pos 0)
+             (len (length line)))
+         (while (and (< pos len)
+                     (string-match journelly-denote--web-link-scan-regexp line pos))
+           (let ((mstart (match-beginning 0))
+                 (mend (match-end 0))
+                 (link-match (match-string 1 line))
+                 (delim-match (match-string 2 line)))
+             (cond
+              (delim-match
+               (setq pos (or (journelly-denote--match-org-verbatim-end line mstart)
+                             mend)))
+              (link-match
+               (when (string-match
+                      "\\`\\[\\[\\(https?://\\(?:\\\\[][]\\|[^][\n]\\)+\\)\\]\\[\\([^]\n]+\\)\\]\\]\\'"
+                      link-match)
+                 (let* ((raw-url (match-string 1 link-match))
+                        (title (match-string 2 link-match))
+                        (url (replace-regexp-in-string "\\\\\\([][]\\)" "\\1" raw-url)))
+                   (unless (gethash url table)
+                     (puthash url title table))))
+               (setq pos mend))
+              (t
+               (setq pos mend))))))
+       line))
+    table))
 
 (defun journelly-denote--rewrite-web-links (body)
   "Convert bare Web Links in BODY into Org `[[url][title]]' links."
@@ -819,7 +876,7 @@ heading, or attachment-only link."
   (let* ((id (journelly-denote-entry-id entry))
          (loc (journelly-denote-entry-location entry))
          (props (journelly-denote-entry-properties entry))
-         (drawer-items (list (cons "JOURNELLY_ID" id)))
+         (drawer-items (list (cons journelly-denote--prop-id id)))
          (plain-lines nil))
     (pcase journelly-denote-metadata-style
       ('properties
@@ -919,46 +976,110 @@ Return a plist of drawer components, or nil if no leading drawer exists."
                    (string-trim (match-string 2 line)))))
              (plist-get parts :drawer-lines))))
 
+(defun journelly-denote--strip-trailing-newlines (text)
+  "Remove trailing newline characters from LF-normalized TEXT, preserving spaces."
+  (replace-regexp-in-string "\n+\\'" "" text))
+
 (defun journelly-denote--hash-property-line-p (line)
   "Return non-nil if drawer LINE is a Journelly fingerprint property."
   (let ((case-fold-search t))
     (string-match-p
-     "^[ \t]*:\\(?:JOURNELLY_SOURCE_HASH\\|JOURNELLY_SYNCED_HASH\\):[ \t]*"
+     (format "^[ \t]*:\\(?:%s\\|%s\\):[ \t]*"
+             journelly-denote--prop-source-hash
+             journelly-denote--prop-synced-hash)
      line)))
+
+(defun journelly-denote--transform-block-drawer (block fn)
+  "Normalize BLOCK, apply FN to its leading drawer lines, and reassemble.
+Strips only trailing newline separators, preserving user-editable trailing
+spaces on content lines."
+  (let ((norm (journelly-denote--strip-trailing-newlines
+               (journelly-denote--normalize-newlines block))))
+    (if-let* ((parts (journelly-denote--block-drawer-parts norm)))
+        (journelly-denote--reassemble-block-parts
+         parts (funcall fn (plist-get parts :drawer-lines)))
+      norm)))
 
 (defun journelly-denote--strip-block-hashes (block)
   "Return BLOCK with fingerprint lines removed from its leading drawer."
-  (let ((norm (string-trim-right (journelly-denote--normalize-newlines block))))
-    (if-let* ((parts (journelly-denote--block-drawer-parts norm)))
-        (journelly-denote--reassemble-block-parts
-         parts
-         (cl-remove-if #'journelly-denote--hash-property-line-p
-                       (plist-get parts :drawer-lines)))
-      norm)))
+  (journelly-denote--transform-block-drawer
+   block (lambda (lines)
+           (cl-remove-if #'journelly-denote--hash-property-line-p lines))))
 
 (defun journelly-denote--compute-synced-hash (block)
   "Compute `:JOURNELLY_SYNCED_HASH:' for rendered Org entry BLOCK."
   (journelly-denote--hash-string (journelly-denote--strip-block-hashes block)))
 
-(defun journelly-denote--normalize-legacy-block (block)
+(defun journelly-denote--unwrap-bare-org-web-links (text bare-urls expected-text)
+  "Unwrap Org `[[url][desc]]' links in TEXT only when URL is in BARE-URLS.
+Preserves explicit Org links that appear verbatim in EXPECTED-TEXT, as well as
+code/example blocks and verbatim spans."
+  (if (null bare-urls)
+      text
+    (journelly-denote--map-lines-outside-blocks
+     text
+     (lambda (line)
+       (let ((pos 0)
+             (len (length line))
+             (out nil))
+         (while (and (< pos len)
+                     (string-match journelly-denote--web-link-scan-regexp line pos))
+           (let ((mstart (match-beginning 0))
+                 (mend (match-end 0))
+                 (link-match (match-string 1 line))
+                 (delim-match (match-string 2 line)))
+             (when (> mstart pos)
+               (push (substring line pos mstart) out))
+             (cond
+              (delim-match
+               (let ((span-end (or (journelly-denote--match-org-verbatim-end
+                                    line mstart)
+                                   mend)))
+                 (push (substring line mstart span-end) out)
+                 (setq pos span-end)))
+              (link-match
+               (if (and (string-match
+                         "\\`\\[\\[\\(https?://\\(?:\\\\[][]\\|[^][\n]\\)+\\)\\]\\(?:\\[[^]\n]*\\]\\)?\\]\\'"
+                         link-match)
+                        (let ((url (replace-regexp-in-string
+                                    "\\\\\\([][]\\)" "\\1"
+                                    (match-string 1 link-match))))
+                          (and (member url bare-urls)
+                               (not (and expected-text
+                                         (string-search link-match expected-text))))))
+                   (push (replace-regexp-in-string
+                          "\\\\\\([][]\\)" "\\1"
+                          (match-string 1 link-match))
+                         out)
+                 (push link-match out))
+               (setq pos mend))
+              (t
+               (push (substring line mstart mend) out)
+               (setq pos mend)))))
+         (when (< pos len)
+           (push (substring line pos) out))
+         (apply #'concat (nreverse out)))))))
+
+(defun journelly-denote--normalize-legacy-block (block &optional bare-urls expected-text)
   "Normalize Org entry BLOCK for hashless legacy comparison without HTTP.
-Unwraps Org Web Links outside code blocks, normalizes heading tag spacing,
-and trims trailing whitespace."
-  (let* ((norm (string-trim-right (journelly-denote--normalize-newlines block)))
-         (unwrapped (journelly-denote--unwrap-org-web-links norm))
+Unwraps Org Web Links only for URLs in BARE-URLS (preserving explicit Org links
+present in EXPECTED-TEXT) and normalizes Org tag alignment on the heading line."
+  (let* ((norm (journelly-denote--strip-trailing-newlines
+                (journelly-denote--normalize-newlines block)))
+         (unwrapped (journelly-denote--unwrap-bare-org-web-links
+                     norm bare-urls expected-text))
          (nl (string-search "\n" unwrapped))
          (heading (if nl (substring unwrapped 0 nl) unwrapped))
          (rest (if nl (substring unwrapped nl) ""))
          (norm-heading
-          (string-trim-right
-           (replace-regexp-in-string
-            "[ \t]+\\(:[^ \t\n]+:\\)[ \t]*\\'" " \\1" heading))))
+          (replace-regexp-in-string
+           "[ \t]+\\(:[^ \t\n]+:\\)[ \t]*\\'" " \\1" heading)))
     (concat norm-heading rest)))
 
 (defun journelly-denote--legacy-block-matches-entry-p (entry old-block)
   "Return non-nil if hashless legacy Synced Entry OLD-BLOCK matches ENTRY.
-Performs zero HTTP requests by formatting with `journelly-denote-convert-links'
-disabled and unwrapping existing Org Web Links on both sides."
+Performs zero HTTP requests, preserves explicit Org link descriptions from
+ENTRY, and accepts any of the three `journelly-denote-metadata-style' formats."
   (let* ((subdir (string-trim-right journelly-denote-attachments-subdir "/"))
          (rewritten-assets
           (cl-remove-if-not
@@ -966,56 +1087,60 @@ disabled and unwrapping existing Org Web Links on both sides."
              (string-search (format "file:%s/%s" subdir (file-name-nondirectory rel))
                             old-block))
            (journelly-denote-entry-assets entry)))
-         (expected (let ((journelly-denote-convert-links nil))
-                     (journelly-denote--format-entry-base entry rewritten-assets))))
-    (string= (journelly-denote--normalize-legacy-block old-block)
-             (journelly-denote--normalize-legacy-block expected))))
+         (bare-urls (journelly-denote--extract-bare-web-link-urls
+                     (journelly-denote-entry-body entry))))
+    (cl-some
+     (lambda (style)
+       (let* ((journelly-denote-metadata-style style)
+              (journelly-denote-convert-links nil)
+              (expected (journelly-denote--format-entry-base entry rewritten-assets)))
+         (string= (journelly-denote--normalize-legacy-block
+                   old-block bare-urls expected)
+                  (journelly-denote--normalize-legacy-block expected))))
+     '(properties plain-text omit))))
 
 (defun journelly-denote--set-block-hashes (block source-hash synced-hash)
   "Return BLOCK with `:JOURNELLY_SOURCE_HASH:' and `:JOURNELLY_SYNCED_HASH:' set.
 Places them right after `:JOURNELLY_ID:' in the leading `:PROPERTIES:' drawer."
-  (let* ((norm (string-trim-right (journelly-denote--normalize-newlines block)))
-         (parts (journelly-denote--block-drawer-parts norm)))
-    (if (not parts)
-        norm
-      (let ((cleaned (cl-remove-if #'journelly-denote--hash-property-line-p
-                                   (plist-get parts :drawer-lines)))
-            (case-fold-search t)
-            (inserted nil)
-            (out nil))
-        (dolist (line cleaned)
-          (push line out)
-          (when (and (not inserted)
-                     (string-match "^\\([ \t]*\\):JOURNELLY_ID:[ \t]+" line))
-            (let ((indent (match-string 1 line)))
-              (when source-hash
-                (push (format "%s:JOURNELLY_SOURCE_HASH: %s" indent source-hash) out))
-              (when synced-hash
-                (push (format "%s:JOURNELLY_SYNCED_HASH: %s" indent synced-hash) out))
-              (setq inserted t))))
-        (unless inserted
-          (when source-hash
-            (push (format ":JOURNELLY_SOURCE_HASH: %s" source-hash) out))
-          (when synced-hash
-            (push (format ":JOURNELLY_SYNCED_HASH: %s" synced-hash) out)))
-        (journelly-denote--reassemble-block-parts parts (nreverse out))))))
+  (journelly-denote--transform-block-drawer
+   block
+   (lambda (lines)
+     (let ((cleaned (cl-remove-if #'journelly-denote--hash-property-line-p lines))
+           (case-fold-search t)
+           (id-re (format "^\\([ \t]*\\):%s:[ \t]+" journelly-denote--prop-id))
+           (inserted nil)
+           (out nil))
+       (dolist (line cleaned)
+         (push line out)
+         (when (and (not inserted) (string-match id-re line))
+           (let ((indent (match-string 1 line)))
+             (when source-hash
+               (push (format "%s:%s: %s" indent journelly-denote--prop-source-hash source-hash) out))
+             (when synced-hash
+               (push (format "%s:%s: %s" indent journelly-denote--prop-synced-hash synced-hash) out))
+             (setq inserted t))))
+       (unless inserted
+         (when source-hash
+           (push (format ":%s: %s" journelly-denote--prop-source-hash source-hash) out))
+         (when synced-hash
+           (push (format ":%s: %s" journelly-denote--prop-synced-hash synced-hash) out)))
+       (nreverse out)))))
 
 (defun journelly-denote--update-block-synced-hash (block synced-hash)
   "Replace existing `:JOURNELLY_SYNCED_HASH:' value in BLOCK with SYNCED-HASH."
-  (let* ((norm (string-trim-right (journelly-denote--normalize-newlines block)))
-         (parts (journelly-denote--block-drawer-parts norm)))
-    (if (not parts)
-        norm
-      (let ((case-fold-search t)
-            (new-lines
-             (mapcar
-              (lambda (line)
-                (if (string-match "^\\([ \t]*\\):JOURNELLY_SYNCED_HASH:[ \t]*.*$" line)
-                    (format "%s:JOURNELLY_SYNCED_HASH: %s"
-                            (match-string 1 line) synced-hash)
-                  line))
-              (plist-get parts :drawer-lines))))
-        (journelly-denote--reassemble-block-parts parts new-lines)))))
+  (journelly-denote--transform-block-drawer
+   block
+   (lambda (lines)
+     (let ((case-fold-search t)
+           (re (format "^\\([ \t]*\\):%s:[ \t]*.*$" journelly-denote--prop-synced-hash)))
+       (mapcar (lambda (line)
+                 (if (string-match re line)
+                     (format "%s:%s: %s"
+                             (match-string 1 line)
+                             journelly-denote--prop-synced-hash
+                             synced-hash)
+                   line))
+               lines)))))
 
 (defun journelly-denote--format-entry-base (entry available-assets)
   "Format ENTRY as a level-1 Org entry string without fingerprint properties.
@@ -1145,14 +1270,166 @@ inside `#+begin_src' or `#+begin_example' blocks stay attached to their entry."
      (string-trim
       (string-join (cl-remove-if #'string-empty-p (list (or title "") rest)) "\n")))))
 
-(defun journelly-denote--entry-duplicate-reason (entry existing-text)
-  "Return `id', `body', or nil if ENTRY is already in EXISTING-TEXT."
+(defun journelly-denote--scan-org-journal-blocks (text)
+  "Scan Denote Journal Org TEXT into a plist of `:header-end' and `:blocks'.
+Each item in `:blocks' is a plist with `:start', `:end', `:minutes', and
+`:text', where `:start' and `:end' are exact character offsets in TEXT covering
+the block without trailing block-separating newlines (preserving trailing spaces
+on content lines).  Level-1 `* ' lines inside `#+begin_src' or `#+begin_example'
+blocks stay attached to their enclosing block."
+  (let ((len (length text))
+        (pos 0)
+        (in-block nil)
+        (header-end (length text))
+        (starts nil))
+    (while (< pos len)
+      (let* ((nl (string-search "\n" text pos))
+             (line-end (or nl len))
+             (next-pos (if nl (1+ nl) len))
+             (raw-line (substring text pos line-end))
+             (line (string-remove-suffix "\r" raw-line))
+             (low (downcase (string-trim line))))
+        (cond
+         ((or (string-prefix-p "#+begin_src" low)
+              (string-prefix-p "#+begin_example" low))
+          (setq in-block t))
+         ((or (string-prefix-p "#+end_src" low)
+              (string-prefix-p "#+end_example" low))
+          (setq in-block nil))
+         ((and (not in-block) (string-prefix-p "* " line))
+          (unless starts (setq header-end pos))
+          (push pos starts)))
+        (setq pos next-pos)))
+    (setq starts (nreverse starts))
+    (let ((blocks nil)
+          (rest starts))
+      (while rest
+        (let* ((bstart (car rest))
+               (raw-end (or (cadr rest) len))
+               (bend raw-end))
+          (while (and (> bend bstart)
+                      (or (eq (aref text (1- bend)) ?\n)
+                          (eq (aref text (1- bend)) ?\r)))
+            (setq bend (1- bend)))
+          (let* ((btext (substring text bstart bend))
+                 (first-nl (string-search "\n" btext))
+                 (first-line (string-remove-suffix
+                              "\r" (if first-nl (substring btext 0 first-nl) btext)))
+                 (mins (if (string-match "^\\* \\([0-9]\\{2\\}:[0-9]\\{2\\}\\)\\(?: \\|$\\)"
+                                         first-line)
+                           (journelly-denote--time-to-minutes (match-string 1 first-line))
+                         journelly-denote--untimed-minutes)))
+            (push (list :start bstart :end bend :minutes mins :text btext) blocks)))
+        (setq rest (cdr rest)))
+      (list :header-end header-end :blocks (nreverse blocks)))))
+
+(defun journelly-denote--replace-block-ranges (text range-replacements)
+  "Apply RANGE-REPLACEMENTS to TEXT without disturbing untouched regions.
+RANGE-REPLACEMENTS is a list of (START END NEW-TEXT) non-overlapping ranges."
+  (let ((sorted (sort (copy-sequence range-replacements)
+                      (lambda (a b) (> (car a) (car b)))))
+        (out text))
+    (dolist (item sorted)
+      (let ((start (nth 0 item))
+            (end (nth 1 item))
+            (repl (nth 2 item)))
+        (setq out (concat (substring out 0 start)
+                          repl
+                          (substring out end)))))
+    out))
+
+(defun journelly-denote--scan-displaced-ids (text)
+  "Scan non-code lines of TEXT for `:JOURNELLY_ID:' occurrences.
+Return a list of plists with `:kind' `displaced', `:id', `:source-hash',
+and `:synced-hash'."
+  (let ((lines (split-string (journelly-denote--normalize-newlines text) "\n"))
+        (in-code nil)
+        (in-drawer nil)
+        (drawer-props nil)
+        (results nil)
+        (case-fold-search t)
+        (id-re (format "^[ \t]*:%s:[ \t]+\\(.+\\)$" journelly-denote--prop-id)))
+    (cl-flet ((flush-drawer ()
+                (when-let* ((id (cdr (assoc journelly-denote--prop-id drawer-props))))
+                  (push (list :kind 'displaced
+                              :id id
+                              :source-hash (cdr (assoc journelly-denote--prop-source-hash
+                                                       drawer-props))
+                              :synced-hash (cdr (assoc journelly-denote--prop-synced-hash
+                                                       drawer-props)))
+                        results))
+                (setq drawer-props nil
+                      in-drawer nil)))
+      (dolist (line lines)
+        (let ((low (downcase (string-trim line))))
+          (cond
+           ((or (string-prefix-p "#+begin_src" low)
+                (string-prefix-p "#+begin_example" low))
+            (when in-drawer (flush-drawer))
+            (setq in-code t))
+           ((or (string-prefix-p "#+end_src" low)
+                (string-prefix-p "#+end_example" low))
+            (setq in-code nil))
+           (in-code nil)
+           ((string-match-p "^[ \t]*:PROPERTIES:[ \t]*$" line)
+            (when in-drawer (flush-drawer))
+            (setq in-drawer t
+                  drawer-props nil))
+           ((and in-drawer (string-match-p "^[ \t]*:END:[ \t]*$" line))
+            (flush-drawer))
+           (in-drawer
+            (when (string-match "^[ \t]*:\\([A-Za-z0-9_-]+\\):[ \t]*\\(.*\\)$" line)
+              (push (cons (upcase (match-string 1 line))
+                          (string-trim (match-string 2 line)))
+                    drawer-props)))
+           ((string-match id-re line)
+            (push (list :kind 'displaced
+                        :id (string-trim (match-string 1 line))
+                        :source-hash nil
+                        :synced-hash nil)
+                  results)))))
+      (when in-drawer (flush-drawer)))
+    (nreverse results)))
+
+(defun journelly-denote--index-journal-ids (existing-text)
+  "Index all non-code `:JOURNELLY_ID:' occurrences in EXISTING-TEXT.
+Return a hash table mapping each ID to a list of match plists (ordered as in
+EXISTING-TEXT).  Each match plist has `:kind' (`leading' or `displaced') plus
+`:block' (for `leading') or `:source-hash' and `:synced-hash' (for `displaced')."
+  (let ((table (make-hash-table :test #'equal)))
+    (when (and existing-text (not (string-empty-p existing-text)))
+      (let* ((scanned (journelly-denote--scan-org-journal-blocks existing-text))
+             (header-end (plist-get scanned :header-end))
+             (header (substring existing-text 0 header-end)))
+        (cl-flet ((record (id rec)
+                    (puthash id (nconc (gethash id table) (list rec)) table)))
+          (dolist (rec (journelly-denote--scan-displaced-ids header))
+            (record (plist-get rec :id) rec))
+          (dolist (blk (plist-get scanned :blocks))
+            (let* ((btext (plist-get blk :text))
+                   (parts (journelly-denote--block-drawer-parts btext)))
+              (if parts
+                  (progn
+                    (when-let* ((id (journelly-denote--block-property
+                                     btext journelly-denote--prop-id)))
+                      (record id (list :kind 'leading :id id :block blk)))
+                    (let ((body (plist-get parts :body)))
+                      (unless (string-empty-p body)
+                        (dolist (rec (journelly-denote--scan-displaced-ids body))
+                          (record (plist-get rec :id) rec)))))
+                (dolist (rec (journelly-denote--scan-displaced-ids btext))
+                  (record (plist-get rec :id) rec))))))))
+    table))
+
+(defun journelly-denote--entry-duplicate-reason (entry existing-text &optional id-index)
+  "Return `id', `body', or nil if ENTRY is already in EXISTING-TEXT.
+Uses structural Org block parsing (ignoring `#+begin_src'/`#+begin_example'
+blocks) via optional precomputed ID-INDEX."
   (when (and existing-text (not (string-empty-p existing-text)))
-    (let ((id (journelly-denote-entry-id entry)))
+    (let ((id (journelly-denote-entry-id entry))
+          (index (or id-index (journelly-denote--index-journal-ids existing-text))))
       (cond
-       ((string-match-p
-         (format "^[ \t]*:JOURNELLY_ID:[ \t]+%s[ \t]*$" (regexp-quote id))
-         existing-text)
+       ((gethash id index)
         'id)
        ((and journelly-denote-dedup-by-body
              (let* ((assets (journelly-denote-entry-assets entry))
@@ -1259,12 +1536,13 @@ Does not create any directory or file."
       (buffer-string))))
 
 (defun journelly-denote--read-day-cached (date cache)
-  "Return (PATH . TEXT) for DATE (`YYYY-MM-DD'), memoized in CACHE."
+  "Return plist `(:path :text :id-index)' for DATE, memoized in CACHE."
   (or (gethash date cache)
       (let* ((path (journelly-denote--find-existing-day-file date))
              (text (when path
                      (journelly-denote--read-file-text path)))
-             (val (cons path text)))
+             (id-index (journelly-denote--index-journal-ids text))
+             (val (list :path path :text text :id-index id-index)))
         (puthash date val cache)
         val)))
 
@@ -1294,33 +1572,6 @@ Does not create any directory or file."
             (setcdr cell (append (cdr cell) (list entry)))
           (setq groups (append groups (list (cons date (list entry))))))))
     (sort groups (lambda (a b) (string< (car a) (car b))))))
-
-(defun journelly-denote--index-blocks-by-id (existing-text)
-  "Return a hash table mapping `:JOURNELLY_ID:' to Org block text in EXISTING-TEXT."
-  (let ((table (make-hash-table :test #'equal)))
-    (when (and existing-text (not (string-empty-p existing-text)))
-      (dolist (blk (cdr (journelly-denote--split-org-journal existing-text)))
-        (when-let* ((id (journelly-denote--block-property (cdr blk) "JOURNELLY_ID")))
-          (unless (gethash id table)
-            (puthash id (cdr blk) table)))))
-    table))
-
-(defun journelly-denote--replace-blocks-in-org-text (existing-text replacements)
-  "Replace Org blocks in EXISTING-TEXT using REPLACEMENTS hash table (ID -> TEXT).
-Preserves the file header, surrounding manual entries, and block order."
-  (let* ((split (journelly-denote--split-org-journal existing-text))
-         (header (car split))
-         (updated-blocks
-          (mapcar (lambda (blk)
-                    (let* ((text (cdr blk))
-                           (id (journelly-denote--block-property text "JOURNELLY_ID"))
-                           (repl (and id (gethash id replacements))))
-                      (or repl text)))
-                  (cdr split)))
-         (body (mapconcat #'identity updated-blocks "\n")))
-    (if (string-empty-p body)
-        (concat header "\n")
-      (concat header "\n\n" body "\n"))))
 
 (defun journelly-denote--lookback-cutoff-date ()
   "Return `YYYY-MM-DD' cutoff date for incremental update lookback."
@@ -1352,7 +1603,9 @@ CUTOFF-DATE.  Return a plist with keys `:selected', `:checked', and
           (let* ((date (journelly-denote-entry-date entry))
                  (day-info (journelly-denote--read-day-cached date day-cache))
                  (dup (journelly-denote--entry-duplicate-reason
-                       entry (cdr day-info))))
+                       entry
+                       (plist-get day-info :text)
+                       (plist-get day-info :id-index))))
             (push entry selected)
             (when (and (eq dup 'id)
                        (or (not journelly-denote-update-existing)
@@ -1361,10 +1614,21 @@ CUTOFF-DATE.  Return a plist with keys `:selected', `:checked', and
               (throw 'journelly-stop nil)))))
       (list :selected selected :checked checked :stopped-at-id stopped-at-id))))
 
+(defun journelly-denote--asset-within-root-p (src assets-root)
+  "Return non-nil if resolved SRC stays inside resolved ASSETS-ROOT."
+  (let* ((root (file-name-as-directory (file-truename assets-root)))
+         (real-src (file-truename src)))
+    (and (string-prefix-p root real-src)
+         (> (length real-src) (length root))
+         (not (file-directory-p real-src)))))
+
 (defun journelly-denote--process-entry-assets (entry source-dir attach-dir dry-run)
   "Process attachments for ENTRY between SOURCE-DIR and ATTACH-DIR.
-Return a plist of `:available', `:statuses', `:counts', and `:warnings'."
-  (let ((available nil)
+Rejects any asset whose resolved path escapes `Journelly.org.assets/' under
+SOURCE-DIR.  Return a plist of `:available', `:statuses', `:counts', and
+`:warnings'."
+  (let ((assets-root (expand-file-name "Journelly.org.assets" source-dir))
+        (available nil)
         (statuses nil)
         (warnings nil)
         (copied 0)
@@ -1374,7 +1638,11 @@ Return a plist of `:available', `:statuses', `:counts', and `:warnings'."
     (dolist (rel (journelly-denote-entry-assets entry))
       (let* ((src (expand-file-name rel source-dir))
              (dest (expand-file-name (file-name-nondirectory rel) attach-dir))
-             (res (journelly-denote--resize-or-copy-asset src dest dry-run))
+             (res (if (journelly-denote--asset-within-root-p src assets-root)
+                      (journelly-denote--resize-or-copy-asset src dest dry-run)
+                    (list :status 'missing
+                          :warning (format "Rejected asset outside Journelly.org.assets/: %s"
+                                           rel))))
              (st (plist-get res :status))
              (warn (plist-get res :warning)))
         (when warn (push warn warnings))
@@ -1391,6 +1659,20 @@ Return a plist of `:available', `:statuses', `:counts', and `:warnings'."
           :resized resized
           :existing existing
           :missing missing)))
+
+(defun journelly-denote--duplicate-matches-unchanged-p (matches current-source)
+  "Return non-nil if every entry in MATCHES is clean and matches CURRENT-SOURCE."
+  (cl-every
+   (lambda (m)
+     (when (eq (plist-get m :kind) 'leading)
+       (let* ((old-block (plist-get (plist-get m :block) :text))
+              (stored-source (journelly-denote--block-property
+                              old-block journelly-denote--prop-source-hash))
+              (stored-synced (journelly-denote--block-property
+                              old-block journelly-denote--prop-synced-hash)))
+         (and stored-source stored-synced
+              (string= stored-source current-source)))))
+   matches))
 
 (defun journelly-denote--run (dry-run &optional full-scan)
   "Execute sync (or dry-run when DRY-RUN is non-nil) and return a report struct.
@@ -1427,114 +1709,167 @@ at the first already-synced `:JOURNELLY_ID:' strictly older than that cutoff."
       (let* ((date (car group))
              (day-entries (cdr group))
              (day-info (journelly-denote--read-day-cached date day-cache))
-             (existing-path (car day-info))
-             (existing-text (cdr day-info))
-             (blocks-by-id (journelly-denote--index-blocks-by-id existing-text))
-             (replacements (make-hash-table :test #'equal))
+             (existing-path (plist-get day-info :path))
+             (existing-text (plist-get day-info :text))
+             (id-index (plist-get day-info :id-index))
+             (replaced-ids (make-hash-table :test #'equal))
+             (range-replacements nil)
              (to-add nil)
-             (day-log nil))
-        (dolist (entry day-entries)
-          (let ((dup (journelly-denote--entry-duplicate-reason entry existing-text)))
-            (pcase dup
-              ('id
-               (let* ((id (journelly-denote-entry-id entry))
-                      (old-block (gethash id blocks-by-id))
-                      (outside-window (and cutoff-date (string< date cutoff-date))))
-                 (if (or (not journelly-denote-update-existing)
-                         outside-window
-                         (null old-block))
-                     (progn
-                       (setq skipped-id-count (1+ skipped-id-count))
-                       (push (list :action 'skip-id :entry entry) day-log))
-                   (let* ((stored-source (journelly-denote--block-property
-                                          old-block "JOURNELLY_SOURCE_HASH"))
-                          (stored-synced (journelly-denote--block-property
-                                          old-block "JOURNELLY_SYNCED_HASH"))
-                          (current-source (journelly-denote--compute-source-hash entry)))
-                     (cond
-                      ((and stored-source stored-synced
-                            (string= stored-source current-source))
-                       (setq skipped-id-count (1+ skipped-id-count))
-                       (push (list :action 'skip-id :entry entry) day-log))
-                      ((and stored-source stored-synced
-                            (string= stored-synced
-                                     (journelly-denote--compute-synced-hash old-block)))
-                       (journelly-denote--seed-web-link-cache-from-block old-block)
-                       (let* ((ares (journelly-denote--process-entry-assets
-                                     entry source-dir attach-dir dry-run))
-                              (formatted (journelly-denote-format-entry
-                                          entry (plist-get ares :available))))
-                         (setq assets-copied (+ assets-copied (plist-get ares :copied))
-                               assets-resized (+ assets-resized (plist-get ares :resized))
-                               assets-existing (+ assets-existing (plist-get ares :existing))
-                               assets-missing (+ assets-missing (plist-get ares :missing))
-                               warnings (nconc warnings (plist-get ares :warnings)))
-                         (puthash id formatted replacements)
-                         (setq updated-count (1+ updated-count))
-                         (push (list :action 'update
-                                     :entry entry
-                                     :formatted formatted
-                                     :assets (plist-get ares :statuses))
-                               day-log)))
-                      ((or stored-source stored-synced)
-                       (setq conflict-count (1+ conflict-count)
-                             warnings (nconc warnings
-                                             (list (format "Sync Conflict in %s for :JOURNELLY_ID: %s (both Journelly.org and Synced Entry changed); skipped"
-                                                           (file-name-nondirectory existing-path) id))))
-                       (push (list :action 'conflict :entry entry) day-log))
-                      ((journelly-denote--legacy-block-matches-entry-p entry old-block)
-                       (let* ((synced-hash (journelly-denote--compute-synced-hash old-block))
-                              (stamped (journelly-denote--set-block-hashes
-                                        old-block current-source synced-hash)))
-                         (puthash id stamped replacements)
-                         (setq stamped-count (1+ stamped-count))
-                         (push (list :action 'stamp :entry entry) day-log)))
-                      (t
-                       (setq conflict-count (1+ conflict-count)
-                             warnings (nconc warnings
-                                             (list (format "Sync Conflict in %s for :JOURNELLY_ID: %s (legacy Synced Entry differs from Journelly.org); skipped"
-                                                           (file-name-nondirectory existing-path) id))))
-                       (push (list :action 'conflict :entry entry) day-log)))))))
-              ('body
-               (setq skipped-body-count (1+ skipped-body-count))
-               (push (list :action 'skip-body :entry entry) day-log))
-              (_
-               (let* ((ares (journelly-denote--process-entry-assets
-                             entry source-dir attach-dir dry-run))
-                      (formatted (journelly-denote-format-entry
-                                  entry (plist-get ares :available))))
-                 (setq assets-copied (+ assets-copied (plist-get ares :copied))
-                       assets-resized (+ assets-resized (plist-get ares :resized))
-                       assets-existing (+ assets-existing (plist-get ares :existing))
-                       assets-missing (+ assets-missing (plist-get ares :missing))
-                       warnings (nconc warnings (plist-get ares :warnings)))
-                 (push (cons (journelly-denote-entry-time entry) formatted) to-add)
-                 (setq added-count (1+ added-count))
-                 (push (list :action 'add
-                             :entry entry
-                             :formatted formatted
-                             :assets (plist-get ares :statuses))
-                       day-log))))))
+             (day-log nil)
+             (day-added 0)
+             (day-updated 0)
+             (day-stamped 0))
+        (cl-flet ((record-conflict (entry id reason)
+                    (setq conflict-count (1+ conflict-count)
+                          warnings (nconc warnings
+                                          (list (format "Sync Conflict in %s for :%s: %s (%s); skipped"
+                                                        (file-name-nondirectory existing-path)
+                                                        journelly-denote--prop-id
+                                                        id reason))))
+                    (push (list :action 'conflict :entry entry) day-log)))
+          (dolist (entry day-entries)
+            (let ((dup (journelly-denote--entry-duplicate-reason
+                        entry existing-text id-index)))
+              (pcase dup
+                ('id
+                 (let* ((id (journelly-denote-entry-id entry))
+                        (matches (gethash id id-index))
+                        (outside-window (and cutoff-date (string< date cutoff-date))))
+                   (if (or (not journelly-denote-update-existing)
+                           outside-window
+                           (null matches))
+                       (progn
+                         (setq skipped-id-count (1+ skipped-id-count))
+                         (push (list :action 'skip-id :entry entry) day-log))
+                     (let ((current-source (journelly-denote--compute-source-hash entry)))
+                       (cond
+                        ((or (> (length matches) 1) (gethash id replaced-ids))
+                         (if (and (not (gethash id replaced-ids))
+                                  (journelly-denote--duplicate-matches-unchanged-p
+                                   matches current-source))
+                             (progn
+                               (setq skipped-id-count (1+ skipped-id-count))
+                               (push (list :action 'skip-id :entry entry) day-log))
+                           (record-conflict entry id "ambiguous duplicate :JOURNELLY_ID:")))
+                        ((eq (plist-get (car matches) :kind) 'displaced)
+                         (let ((stored-source (plist-get (car matches) :source-hash))
+                               (stored-synced (plist-get (car matches) :synced-hash)))
+                           (if (and stored-source stored-synced
+                                    (string= stored-source current-source))
+                               (progn
+                                 (setq skipped-id-count (1+ skipped-id-count))
+                                 (push (list :action 'skip-id :entry entry) day-log))
+                             (record-conflict
+                              entry id "Synced Entry drawer is displaced from leading position"))))
+                        (t
+                         (let* ((blk (plist-get (car matches) :block))
+                                (old-block (plist-get blk :text))
+                                (bstart (plist-get blk :start))
+                                (bend (plist-get blk :end))
+                                (stored-source (journelly-denote--block-property
+                                                old-block journelly-denote--prop-source-hash))
+                                (stored-synced (journelly-denote--block-property
+                                                old-block journelly-denote--prop-synced-hash)))
+                           (cond
+                            ((and stored-source stored-synced
+                                  (string= stored-source current-source))
+                             (setq skipped-id-count (1+ skipped-id-count))
+                             (push (list :action 'skip-id :entry entry) day-log))
+                            ((and stored-source stored-synced
+                                  (string= stored-synced
+                                           (journelly-denote--compute-synced-hash old-block)))
+                             (let* ((journelly-denote--entry-web-link-titles
+                                     (journelly-denote--extract-block-web-link-titles old-block))
+                                    (ares (journelly-denote--process-entry-assets
+                                           entry source-dir attach-dir dry-run))
+                                    (formatted (journelly-denote-format-entry
+                                                entry (plist-get ares :available))))
+                               (setq assets-copied (+ assets-copied (plist-get ares :copied))
+                                     assets-resized (+ assets-resized (plist-get ares :resized))
+                                     assets-existing (+ assets-existing (plist-get ares :existing))
+                                     assets-missing (+ assets-missing (plist-get ares :missing))
+                                     warnings (nconc warnings (plist-get ares :warnings)))
+                               (puthash id t replaced-ids)
+                               (push (list bstart bend formatted) range-replacements)
+                               (setq day-updated (1+ day-updated))
+                               (push (list :action 'update
+                                           :entry entry
+                                           :formatted formatted
+                                           :assets (plist-get ares :statuses))
+                                     day-log)))
+                            ((or stored-source stored-synced)
+                             (record-conflict entry id "both Journelly.org and Synced Entry changed"))
+                            ((journelly-denote--legacy-block-matches-entry-p entry old-block)
+                             (let* ((synced-hash (journelly-denote--compute-synced-hash old-block))
+                                    (stamped (journelly-denote--set-block-hashes
+                                              old-block current-source synced-hash)))
+                               (puthash id t replaced-ids)
+                               (push (list bstart bend stamped) range-replacements)
+                               (setq day-stamped (1+ day-stamped))
+                               (push (list :action 'stamp :entry entry) day-log)))
+                            (t
+                             (record-conflict entry id "legacy Synced Entry differs from Journelly.org"))))))))))
+                ('body
+                 (setq skipped-body-count (1+ skipped-body-count))
+                 (push (list :action 'skip-body :entry entry) day-log))
+                (_
+                 (let* ((ares (journelly-denote--process-entry-assets
+                               entry source-dir attach-dir dry-run))
+                        (formatted (journelly-denote-format-entry
+                                    entry (plist-get ares :available))))
+                   (setq assets-copied (+ assets-copied (plist-get ares :copied))
+                         assets-resized (+ assets-resized (plist-get ares :resized))
+                         assets-existing (+ assets-existing (plist-get ares :existing))
+                         assets-missing (+ assets-missing (plist-get ares :missing))
+                         warnings (nconc warnings (plist-get ares :warnings)))
+                   (push (cons (journelly-denote-entry-time entry) formatted) to-add)
+                   (setq day-added (1+ day-added))
+                   (push (list :action 'add
+                               :entry entry
+                               :formatted formatted
+                               :assets (plist-get ares :statuses))
+                         day-log)))))))
         (setq to-add (nreverse to-add))
         (let ((target-path existing-path)
-              (has-replacements (> (hash-table-count replacements) 0)))
+              (has-replacements (not (null range-replacements)))
+              (write-aborted nil))
           (when (and (not dry-run) (or has-replacements to-add))
-            (setq target-path (or existing-path
-                                  (journelly-denote--ensure-day-file
+            (cond
+             (existing-path
+              (let ((live-text (when (or (get-file-buffer existing-path)
+                                         (file-exists-p existing-path))
+                                 (journelly-denote--read-file-text existing-path))))
+                (if (not (equal live-text existing-text))
+                    (setq write-aborted t
+                          warnings (nconc warnings
+                                          (list (format "Skipped writing %s (%s): file changed during sync; re-run sync to apply changes"
+                                                        (file-name-nondirectory existing-path)
+                                                        date))))
+                  (let* ((after-repl (if has-replacements
+                                         (journelly-denote--replace-block-ranges
+                                          existing-text range-replacements)
+                                       existing-text))
+                         (final-text (if to-add
+                                         (journelly-denote-merge-org-text after-repl to-add)
+                                       after-repl)))
+                    (journelly-denote--write-file existing-path final-text)))))
+             (t
+              (if-let* ((appeared (journelly-denote--find-existing-day-file date)))
+                  (setq write-aborted t
+                        warnings (nconc warnings
+                                        (list (format "Skipped writing %s (%s): file appeared during sync; re-run sync to apply changes"
+                                                      (file-name-nondirectory appeared)
+                                                      date))))
+                (setq target-path (journelly-denote--ensure-day-file
                                    (journelly-denote-entry-timestamp
-                                    (car day-entries)))))
-            (let* ((base-text (or existing-text
-                                  (with-temp-buffer
-                                    (insert-file-contents target-path)
-                                    (buffer-string))))
-                   (after-repl (if has-replacements
-                                   (journelly-denote--replace-blocks-in-org-text
-                                    base-text replacements)
-                                 base-text))
-                   (final-text (if to-add
-                                   (journelly-denote-merge-org-text after-repl to-add)
-                                 after-repl)))
-              (journelly-denote--write-file target-path final-text)))
+                                    (car day-entries))))
+                (let* ((base-text (journelly-denote--read-file-text target-path))
+                       (final-text (journelly-denote-merge-org-text base-text to-add)))
+                  (journelly-denote--write-file target-path final-text))))))
+          (unless write-aborted
+            (setq added-count (+ added-count day-added)
+                  updated-count (+ updated-count day-updated)
+                  stamped-count (+ stamped-count day-stamped)))
           (push (list :date date
                       :existing (and existing-path t)
                       :path target-path
@@ -1757,31 +2092,29 @@ full-scan preview buffer."
 Leaves `:PROPERTIES:' drawers, Org links, code/example blocks, and verbatim
 spans untouched.  When BLOCK matched its stored `:JOURNELLY_SYNCED_HASH:'
 before conversion and changed, recompute and update `:JOURNELLY_SYNCED_HASH:'."
-  (let* ((nl (string-search "\n" block))
-         (heading (if nl (substring block 0 nl) block))
-         (rest (if nl (substring block (1+ nl)) "")))
-    (if (and nl
-             (string-match
-              "\\`\\([ \t]*:PROPERTIES:[ \t]*\n\\(?:[^\n]*\n\\)*?[ \t]*:END:[ \t]*\n?\\)"
-              rest)
-             (string-match-p "^[ \t]*:JOURNELLY_ID:[ \t]+" (match-string 1 rest)))
-        (let* ((drawer (match-string 1 rest))
-               (body (substring rest (match-end 1)))
-               (stored-synced (journelly-denote--block-property
-                               block "JOURNELLY_SYNCED_HASH"))
-               (was-clean (and stored-synced
-                               (string= stored-synced
-                                        (journelly-denote--compute-synced-hash block))))
-               (new-heading (journelly-denote--rewrite-web-links-in-line heading))
-               (new-body (if (string-empty-p body)
-                             body
-                           (journelly-denote--rewrite-web-links body)))
-               (converted (concat new-heading "\n" drawer new-body)))
-          (if (and was-clean (not (string= converted block)))
-              (journelly-denote--update-block-synced-hash
-               converted (journelly-denote--compute-synced-hash converted))
-            converted))
-      block)))
+  (if-let* ((parts (journelly-denote--block-drawer-parts block))
+            (_ (journelly-denote--block-property block journelly-denote--prop-id)))
+      (let* ((stored-synced (journelly-denote--block-property
+                             block journelly-denote--prop-synced-hash))
+             (was-clean (and stored-synced
+                             (string= stored-synced
+                                      (journelly-denote--compute-synced-hash block))))
+             (new-heading (journelly-denote--rewrite-web-links-in-line
+                           (plist-get parts :heading)))
+             (body (plist-get parts :body))
+             (new-body (if (string-empty-p body)
+                           body
+                         (journelly-denote--rewrite-web-links body)))
+             (new-parts (plist-put (plist-put (copy-sequence parts)
+                                              :heading new-heading)
+                                   :body new-body))
+             (converted (journelly-denote--reassemble-block-parts
+                         new-parts (plist-get parts :drawer-lines))))
+        (if (and was-clean (not (string= converted block)))
+            (journelly-denote--update-block-synced-hash
+             converted (journelly-denote--compute-synced-hash converted))
+          converted))
+    block))
 
 (defun journelly-denote--format-backfill-report (res)
   "Format backfill result plist RES as a human-readable report string."
@@ -1849,29 +2182,23 @@ DRY-RUN, preview changes without writing files."
          (changes nil))
     (dolist (path files)
       (let* ((orig (journelly-denote--read-file-text path))
-             (split (journelly-denote--split-org-journal orig))
-             (header (car split))
-             (blocks (cdr split))
-             (file-updated nil)
-             (updated-headings nil)
-             (new-blocks nil))
-        (dolist (blk blocks)
-          (let* ((old-text (cdr blk))
+             (scanned (journelly-denote--scan-org-journal-blocks orig))
+             (range-replacements nil)
+             (updated-headings nil))
+        (dolist (blk (plist-get scanned :blocks))
+          (let* ((old-text (plist-get blk :text))
                  (new-text (journelly-denote--convert-existing-entry-block old-text)))
             (unless (string= old-text new-text)
-              (setq file-updated t
-                    entries-updated (1+ entries-updated))
-              (push (car (split-string new-text "\n")) updated-headings))
-            (push new-text new-blocks)))
-        (when file-updated
+              (setq entries-updated (1+ entries-updated))
+              (push (car (split-string new-text "\n")) updated-headings)
+              (push (list (plist-get blk :start) (plist-get blk :end) new-text)
+                    range-replacements))))
+        (when range-replacements
           (setq files-updated (1+ files-updated))
           (push (cons path (nreverse updated-headings)) changes)
           (unless dry-run
-            (let* ((body (mapconcat #'identity (nreverse new-blocks) "\n"))
-                   (out (if (string-empty-p body)
-                            (concat header "\n")
-                          (concat header "\n\n" body "\n"))))
-              (journelly-denote--write-file path out))))))
+            (journelly-denote--write-file
+             path (journelly-denote--replace-block-ranges orig range-replacements))))))
     (let* ((warnings (nreverse (journelly-denote--web-link-state-warnings
                                 journelly-denote--active-web-link-state)))
            (res (list :dry-run (and dry-run t)

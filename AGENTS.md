@@ -4,7 +4,7 @@
 
 ### Issue tracker
 
-Issues live in GitHub Issues on `marcuslannister/journelly-to-denote-journal` (use the `gh` CLI). See `docs/agents/issue-tracker.md`.
+Issues live in GitHub Issues on `marcuslannister/journelly-denote` (use the `gh` CLI). See `docs/agents/issue-tracker.md`.
 
 ### Triage labels
 

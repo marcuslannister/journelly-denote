@@ -1,4 +1,4 @@
-# journelly-to-denote-journal
+# journelly-denote
 
 Incrementally imports journal entries from a read-only `Journelly.org` source file into daily `denote-journal` Org files.
 

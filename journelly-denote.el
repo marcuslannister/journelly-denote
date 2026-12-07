@@ -33,9 +33,11 @@
 ;; - Uses `denote-journal-path-to-new-or-existing-entry' so user settings such
 ;;   as `denote-journal-directory', `denote-journal-keyword', and
 ;;   `denote-journal-title-format' are respected.
-;; - Scans newest-to-oldest and stops at the first already-synced
-;;   `:JOURNELLY_ID:' property; provides `journelly-denote-sync-all'
-;;   for full rescans of backdated entries.
+;; - Scans newest-to-oldest within a configurable lookback window (default
+;;   7 days) for in-place three-way updates using `:JOURNELLY_SOURCE_HASH:'
+;;   and `:JOURNELLY_SYNCED_HASH:' fingerprints alongside `:JOURNELLY_ID:';
+;;   skips and warns on Sync Conflicts when a Synced Entry was edited locally
+;;   in Emacs, and provides `journelly-denote-sync-all' for full rescans.
 ;; - Copies referenced `Journelly.org.assets/' files into an `attachments/'
 ;;   subdirectory with relative Org links, automatically resizing large photos
 ;;   via ImageMagick (`magick'/`convert') or macOS `sips'.
@@ -83,9 +85,11 @@ Links in imported entries use relative paths like `file:attachments/NAME'."
 
 (defcustom journelly-denote-metadata-style 'properties
   "How to store Journelly location and weather metadata in imported entries.
-- `properties': keep in `:PROPERTIES:' alongside `:JOURNELLY_ID:'.
+- `properties': keep in `:PROPERTIES:' alongside `:JOURNELLY_ID:' and
+  fingerprint properties.
 - `plain-text': render `Location:', `Coordinates:', and `Weather:' lines.
-- `omit': drop location and weather fields (keep only `:JOURNELLY_ID:')."
+- `omit': drop location and weather fields (keep only `:JOURNELLY_ID:' and
+  fingerprint properties)."
   :type '(choice (const :tag "Org :PROPERTIES: drawer" properties)
                  (const :tag "Plain text lines" plain-text)
                  (const :tag "Omit location and weather" omit))
@@ -134,6 +138,24 @@ Fetches each page's HTML title and formats it as `[[url][title]]'."
   :type 'number
   :group 'journelly-denote)
 
+(defcustom journelly-denote-update-existing t
+  "When non-nil, update unmodified Synced Entries when `Journelly.org' changes.
+Uses `:JOURNELLY_SOURCE_HASH:' and `:JOURNELLY_SYNCED_HASH:' in `:PROPERTIES:'
+for three-way conflict detection.  When nil, skip every already-synced
+`:JOURNELLY_ID:' entry (strict append-only sync)."
+  :type 'boolean
+  :group 'journelly-denote)
+
+(defcustom journelly-denote-update-lookback-days 7
+  "Number of calendar days back `journelly-denote-sync' re-checks for edits.
+When `journelly-denote-update-existing' is non-nil, incremental sync stops
+only when an entry's `:JOURNELLY_ID:' already exists and its date is strictly
+older than `today - journelly-denote-update-lookback-days'.  Set to 0 to
+re-check only today's entries during incremental sync; use
+`journelly-denote-sync-all' to check full history."
+  :type 'integer
+  :group 'journelly-denote)
+
 ;;;; Internal constants and data structures
 
 (defconst journelly-denote--heading-regexp
@@ -165,6 +187,9 @@ Fetches each page's HTML title and formats it as `[[url][title]]'."
 
 (defconst journelly-denote--untimed-minutes 9999
   "Sort key for existing Org headings without a leading `HH:MM' timestamp.")
+
+(defconst journelly-denote--hash-length 16
+  "Number of hex characters kept for truncated SHA-1 entry fingerprints.")
 
 (cl-defstruct (journelly-denote-entry
                (:constructor journelly-denote--make-entry))
@@ -205,6 +230,9 @@ Fetches each page's HTML title and formats it as `[[url][title]]'."
   stopped-at-id
   days-planned
   added-count
+  (updated-count 0)
+  (conflict-count 0)
+  (stamped-count 0)
   skipped-id-count
   skipped-body-count
   assets-copied
@@ -723,6 +751,32 @@ success, or nil with a human-readable FAILURE-REASON string on failure."
       (push (substring line pos) out))
     (apply #'concat (nreverse out))))
 
+(defun journelly-denote--seed-web-link-cache-from-block (block)
+  "Seed per-run Web Link cache from existing `[[url][title]]' links in BLOCK.
+Ignores `:PROPERTIES:' drawers and `#+begin_src'/`#+begin_example' blocks."
+  (when-let* ((state journelly-denote--active-web-link-state)
+              (cache (journelly-denote--web-link-state-cache state)))
+    (let* ((parts (journelly-denote--block-drawer-parts block))
+           (text (if parts
+                     (concat (plist-get parts :heading) "\n" (plist-get parts :body))
+                   block)))
+      (journelly-denote--map-lines-outside-blocks
+       text
+       (lambda (line)
+         (let ((pos 0))
+           (while (string-match
+                   "\\[\\[\\(https?://\\(?:\\\\[][]\\|[^][\n]\\)+\\)\\]\\[\\([^]\n]+\\)\\]\\]"
+                   line pos)
+             (let* ((raw-url (match-string 1 line))
+                    (title (match-string 2 line))
+                    (next-pos (match-end 0))
+                    (url (replace-regexp-in-string "\\\\\\([][]\\)" "\\1" raw-url))
+                    (existing (gethash url cache :miss)))
+               (when (or (eq existing :miss) (null (car existing)))
+                 (puthash url (cons title nil) cache))
+               (setq pos next-pos))))
+         line)))))
+
 (defun journelly-denote--rewrite-web-links (body)
   "Convert bare Web Links in BODY into Org `[[url][title]]' links."
   (if (not journelly-denote-convert-links)
@@ -797,8 +851,174 @@ heading, or attachment-only link."
                           "\n:END:")))
       (cons drawer (and plain-lines (string-join plain-lines "\n"))))))
 
-(defun journelly-denote-format-entry (entry available-assets)
-  "Format ENTRY as a Denote Journal level-1 Org entry string.
+(defun journelly-denote--hash-string (text)
+  "Return a deterministic truncated SHA-1 hex digest of UTF-8 encoded TEXT."
+  (substring (secure-hash 'sha1 (encode-coding-string text 'utf-8))
+             0 journelly-denote--hash-length))
+
+(defun journelly-denote--compute-source-hash (entry)
+  "Compute `:JOURNELLY_SOURCE_HASH:' for parsed Journelly ENTRY.
+Covers all synced fields (body including Asset Links, tags, location, and
+entry properties), independent of display settings."
+  (let* ((print-length nil)
+         (print-level nil)
+         (print-quoted nil)
+         (print-circle nil)
+         (payload (prin1-to-string
+                   (list 'v1
+                         (journelly-denote-entry-location entry)
+                         (journelly-denote-entry-tags entry)
+                         (journelly-denote-entry-properties entry)
+                         (journelly-denote-entry-body entry)))))
+    (journelly-denote--hash-string payload)))
+
+(defun journelly-denote--block-drawer-parts (block)
+  "Parse leading `:PROPERTIES:' drawer of Org entry BLOCK.
+Return a plist of drawer components, or nil if no leading drawer exists."
+  (let* ((norm (journelly-denote--normalize-newlines block))
+         (nl (string-search "\n" norm)))
+    (when nl
+      (let ((heading (substring norm 0 nl))
+            (rest (substring norm (1+ nl))))
+        (when (string-match
+               "\\`\\([ \t]*:PROPERTIES:[ \t]*\\)\n\\(\\(?:[^\n]*\n\\)*?\\)\\([ \t]*:END:[ \t]*\\)\\(\n\\|\\'\\)"
+               rest)
+          (let* ((open-line (match-string 1 rest))
+                 (inner (match-string 2 rest))
+                 (end-line (match-string 3 rest))
+                 (sep (match-string 4 rest))
+                 (body (substring rest (match-end 0)))
+                 (inner-lines (if (string-empty-p inner)
+                                  nil
+                                (split-string (string-remove-suffix "\n" inner) "\n"))))
+            (list :heading heading
+                  :open-line open-line
+                  :drawer-lines inner-lines
+                  :end-line end-line
+                  :sep sep
+                  :body body)))))))
+
+(defun journelly-denote--reassemble-block-parts (parts drawer-lines)
+  "Reassemble an Org entry block from PARTS using DRAWER-LINES."
+  (concat (plist-get parts :heading) "\n"
+          (plist-get parts :open-line) "\n"
+          (if drawer-lines
+              (concat (string-join drawer-lines "\n") "\n")
+            "")
+          (plist-get parts :end-line)
+          (plist-get parts :sep)
+          (plist-get parts :body)))
+
+(defun journelly-denote--block-property (block key)
+  "Return trimmed value of property KEY in BLOCK's leading `:PROPERTIES:' drawer."
+  (when-let* ((parts (journelly-denote--block-drawer-parts block))
+              (target (upcase key)))
+    (cl-some (lambda (line)
+               (when (string-match "^[ \t]*:\\([A-Za-z0-9_-]+\\):[ \t]*\\(.*\\)$" line)
+                 (when (string= (upcase (match-string 1 line)) target)
+                   (string-trim (match-string 2 line)))))
+             (plist-get parts :drawer-lines))))
+
+(defun journelly-denote--hash-property-line-p (line)
+  "Return non-nil if drawer LINE is a Journelly fingerprint property."
+  (let ((case-fold-search t))
+    (string-match-p
+     "^[ \t]*:\\(?:JOURNELLY_SOURCE_HASH\\|JOURNELLY_SYNCED_HASH\\):[ \t]*"
+     line)))
+
+(defun journelly-denote--strip-block-hashes (block)
+  "Return BLOCK with fingerprint lines removed from its leading drawer."
+  (let ((norm (string-trim-right (journelly-denote--normalize-newlines block))))
+    (if-let* ((parts (journelly-denote--block-drawer-parts norm)))
+        (journelly-denote--reassemble-block-parts
+         parts
+         (cl-remove-if #'journelly-denote--hash-property-line-p
+                       (plist-get parts :drawer-lines)))
+      norm)))
+
+(defun journelly-denote--compute-synced-hash (block)
+  "Compute `:JOURNELLY_SYNCED_HASH:' for rendered Org entry BLOCK."
+  (journelly-denote--hash-string (journelly-denote--strip-block-hashes block)))
+
+(defun journelly-denote--normalize-legacy-block (block)
+  "Normalize Org entry BLOCK for hashless legacy comparison without HTTP.
+Unwraps Org Web Links outside code blocks, normalizes heading tag spacing,
+and trims trailing whitespace."
+  (let* ((norm (string-trim-right (journelly-denote--normalize-newlines block)))
+         (unwrapped (journelly-denote--unwrap-org-web-links norm))
+         (nl (string-search "\n" unwrapped))
+         (heading (if nl (substring unwrapped 0 nl) unwrapped))
+         (rest (if nl (substring unwrapped nl) ""))
+         (norm-heading
+          (string-trim-right
+           (replace-regexp-in-string
+            "[ \t]+\\(:[^ \t\n]+:\\)[ \t]*\\'" " \\1" heading))))
+    (concat norm-heading rest)))
+
+(defun journelly-denote--legacy-block-matches-entry-p (entry old-block)
+  "Return non-nil if hashless legacy Synced Entry OLD-BLOCK matches ENTRY.
+Performs zero HTTP requests by formatting with `journelly-denote-convert-links'
+disabled and unwrapping existing Org Web Links on both sides."
+  (let* ((subdir (string-trim-right journelly-denote-attachments-subdir "/"))
+         (rewritten-assets
+          (cl-remove-if-not
+           (lambda (rel)
+             (string-search (format "file:%s/%s" subdir (file-name-nondirectory rel))
+                            old-block))
+           (journelly-denote-entry-assets entry)))
+         (expected (let ((journelly-denote-convert-links nil))
+                     (journelly-denote--format-entry-base entry rewritten-assets))))
+    (string= (journelly-denote--normalize-legacy-block old-block)
+             (journelly-denote--normalize-legacy-block expected))))
+
+(defun journelly-denote--set-block-hashes (block source-hash synced-hash)
+  "Return BLOCK with `:JOURNELLY_SOURCE_HASH:' and `:JOURNELLY_SYNCED_HASH:' set.
+Places them right after `:JOURNELLY_ID:' in the leading `:PROPERTIES:' drawer."
+  (let* ((norm (string-trim-right (journelly-denote--normalize-newlines block)))
+         (parts (journelly-denote--block-drawer-parts norm)))
+    (if (not parts)
+        norm
+      (let ((cleaned (cl-remove-if #'journelly-denote--hash-property-line-p
+                                   (plist-get parts :drawer-lines)))
+            (case-fold-search t)
+            (inserted nil)
+            (out nil))
+        (dolist (line cleaned)
+          (push line out)
+          (when (and (not inserted)
+                     (string-match "^\\([ \t]*\\):JOURNELLY_ID:[ \t]+" line))
+            (let ((indent (match-string 1 line)))
+              (when source-hash
+                (push (format "%s:JOURNELLY_SOURCE_HASH: %s" indent source-hash) out))
+              (when synced-hash
+                (push (format "%s:JOURNELLY_SYNCED_HASH: %s" indent synced-hash) out))
+              (setq inserted t))))
+        (unless inserted
+          (when source-hash
+            (push (format ":JOURNELLY_SOURCE_HASH: %s" source-hash) out))
+          (when synced-hash
+            (push (format ":JOURNELLY_SYNCED_HASH: %s" synced-hash) out)))
+        (journelly-denote--reassemble-block-parts parts (nreverse out))))))
+
+(defun journelly-denote--update-block-synced-hash (block synced-hash)
+  "Replace existing `:JOURNELLY_SYNCED_HASH:' value in BLOCK with SYNCED-HASH."
+  (let* ((norm (string-trim-right (journelly-denote--normalize-newlines block)))
+         (parts (journelly-denote--block-drawer-parts norm)))
+    (if (not parts)
+        norm
+      (let ((case-fold-search t)
+            (new-lines
+             (mapcar
+              (lambda (line)
+                (if (string-match "^\\([ \t]*\\):JOURNELLY_SYNCED_HASH:[ \t]*.*$" line)
+                    (format "%s:JOURNELLY_SYNCED_HASH: %s"
+                            (match-string 1 line) synced-hash)
+                  line))
+              (plist-get parts :drawer-lines))))
+        (journelly-denote--reassemble-block-parts parts new-lines)))))
+
+(defun journelly-denote--format-entry-base (entry available-assets)
+  "Format ENTRY as a level-1 Org entry string without fingerprint properties.
 AVAILABLE-ASSETS is the list of relative asset paths that exist locally and
 should be rewritten to `attachments/' links."
   (let* ((rewritten (journelly-denote--rewrite-web-links
@@ -827,6 +1047,15 @@ should be rewritten to `attachments/' links."
           (setq parts (append parts (list "" rest)))
         (setq parts (append parts (list rest)))))
     (string-join parts "\n")))
+
+(defun journelly-denote-format-entry (entry available-assets)
+  "Format ENTRY as a Denote Journal level-1 Org entry string.
+AVAILABLE-ASSETS is the list of relative asset paths that exist locally and
+should be rewritten to `attachments/' links."
+  (let* ((base (journelly-denote--format-entry-base entry available-assets))
+         (source-hash (journelly-denote--compute-source-hash entry))
+         (synced-hash (journelly-denote--compute-synced-hash base)))
+    (journelly-denote--set-block-hashes base source-hash synced-hash)))
 
 ;;;; Deduplication and chronological merge
 
@@ -1066,10 +1295,52 @@ Does not create any directory or file."
           (setq groups (append groups (list (cons date (list entry))))))))
     (sort groups (lambda (a b) (string< (car a) (car b))))))
 
-(defun journelly-denote--select-entries (entries full-scan day-cache)
+(defun journelly-denote--index-blocks-by-id (existing-text)
+  "Return a hash table mapping `:JOURNELLY_ID:' to Org block text in EXISTING-TEXT."
+  (let ((table (make-hash-table :test #'equal)))
+    (when (and existing-text (not (string-empty-p existing-text)))
+      (dolist (blk (cdr (journelly-denote--split-org-journal existing-text)))
+        (when-let* ((id (journelly-denote--block-property (cdr blk) "JOURNELLY_ID")))
+          (unless (gethash id table)
+            (puthash id (cdr blk) table)))))
+    table))
+
+(defun journelly-denote--replace-blocks-in-org-text (existing-text replacements)
+  "Replace Org blocks in EXISTING-TEXT using REPLACEMENTS hash table (ID -> TEXT).
+Preserves the file header, surrounding manual entries, and block order."
+  (let* ((split (journelly-denote--split-org-journal existing-text))
+         (header (car split))
+         (updated-blocks
+          (mapcar (lambda (blk)
+                    (let* ((text (cdr blk))
+                           (id (journelly-denote--block-property text "JOURNELLY_ID"))
+                           (repl (and id (gethash id replacements))))
+                      (or repl text)))
+                  (cdr split)))
+         (body (mapconcat #'identity updated-blocks "\n")))
+    (if (string-empty-p body)
+        (concat header "\n")
+      (concat header "\n\n" body "\n"))))
+
+(defun journelly-denote--lookback-cutoff-date ()
+  "Return `YYYY-MM-DD' cutoff date for incremental update lookback."
+  (let* ((now (decode-time (current-time)))
+         (days (max 0 (or journelly-denote-update-lookback-days 0)))
+         (cutoff (encode-time
+                  (list 0 0 12
+                        (- (decoded-time-day now) days)
+                        (decoded-time-month now)
+                        (decoded-time-year now)
+                        nil -1 nil))))
+    (format-time-string "%Y-%m-%d" cutoff)))
+
+(defun journelly-denote--select-entries (entries full-scan day-cache cutoff-date)
   "Select ENTRIES to inspect, stopping early unless FULL-SCAN is non-nil.
-Uses DAY-CACHE to memoize daily file reads.  Return a plist with keys
-`:selected', `:checked', and `:stopped-at-id'."
+Uses DAY-CACHE to memoize daily file reads.  When
+`journelly-denote-update-existing' is non-nil, incremental scan stops only when
+an entry's `:JOURNELLY_ID:' already exists and its date is strictly older than
+CUTOFF-DATE.  Return a plist with keys `:selected', `:checked', and
+`:stopped-at-id'."
   (if full-scan
       (list :selected entries :checked (length entries) :stopped-at-id nil)
     (let ((checked 0)
@@ -1083,7 +1354,9 @@ Uses DAY-CACHE to memoize daily file reads.  Return a plist with keys
                  (dup (journelly-denote--entry-duplicate-reason
                        entry (cdr day-info))))
             (push entry selected)
-            (when (eq dup 'id)
+            (when (and (eq dup 'id)
+                       (or (not journelly-denote-update-existing)
+                           (and cutoff-date (string< date cutoff-date))))
               (setq stopped-at-id (journelly-denote-entry-id entry))
               (throw 'journelly-stop nil)))))
       (list :selected selected :checked checked :stopped-at-id stopped-at-id))))
@@ -1121,18 +1394,25 @@ Return a plist of `:available', `:statuses', `:counts', and `:warnings'."
 
 (defun journelly-denote--run (dry-run &optional full-scan)
   "Execute sync (or dry-run when DRY-RUN is non-nil) and return a report struct.
-Unless FULL-SCAN is non-nil, scan `Journelly.org' from newest to oldest and
-stop as soon as an entry whose `:JOURNELLY_ID:' is already present in its
-daily Denote Journal file is reached."
+Unless FULL-SCAN is non-nil, scan `Journelly.org' from newest to oldest.
+When `journelly-denote-update-existing' is non-nil, incremental scan re-checks
+entries on or after `today - journelly-denote-update-lookback-days' and stops
+at the first already-synced `:JOURNELLY_ID:' strictly older than that cutoff."
   (let* ((source-file (expand-file-name journelly-denote-source-file))
          (source-dir (file-name-directory source-file))
          (journal-dir (journelly-denote--journal-directory))
          (attach-dir (expand-file-name journelly-denote-attachments-subdir journal-dir))
          (entries (journelly-denote-parse-file source-file))
          (day-cache (make-hash-table :test #'equal))
-         (selection (journelly-denote--select-entries entries full-scan day-cache))
+         (cutoff-date (when (and (not full-scan) journelly-denote-update-existing)
+                        (journelly-denote--lookback-cutoff-date)))
+         (selection (journelly-denote--select-entries
+                     entries full-scan day-cache cutoff-date))
          (grouped (journelly-denote--group-by-date (plist-get selection :selected)))
          (added-count 0)
+         (updated-count 0)
+         (conflict-count 0)
+         (stamped-count 0)
          (skipped-id-count 0)
          (skipped-body-count 0)
          (assets-copied 0)
@@ -1149,14 +1429,72 @@ daily Denote Journal file is reached."
              (day-info (journelly-denote--read-day-cached date day-cache))
              (existing-path (car day-info))
              (existing-text (cdr day-info))
+             (blocks-by-id (journelly-denote--index-blocks-by-id existing-text))
+             (replacements (make-hash-table :test #'equal))
              (to-add nil)
              (day-log nil))
         (dolist (entry day-entries)
           (let ((dup (journelly-denote--entry-duplicate-reason entry existing-text)))
             (pcase dup
               ('id
-               (setq skipped-id-count (1+ skipped-id-count))
-               (push (list :action 'skip-id :entry entry) day-log))
+               (let* ((id (journelly-denote-entry-id entry))
+                      (old-block (gethash id blocks-by-id))
+                      (outside-window (and cutoff-date (string< date cutoff-date))))
+                 (if (or (not journelly-denote-update-existing)
+                         outside-window
+                         (null old-block))
+                     (progn
+                       (setq skipped-id-count (1+ skipped-id-count))
+                       (push (list :action 'skip-id :entry entry) day-log))
+                   (let* ((stored-source (journelly-denote--block-property
+                                          old-block "JOURNELLY_SOURCE_HASH"))
+                          (stored-synced (journelly-denote--block-property
+                                          old-block "JOURNELLY_SYNCED_HASH"))
+                          (current-source (journelly-denote--compute-source-hash entry)))
+                     (cond
+                      ((and stored-source stored-synced
+                            (string= stored-source current-source))
+                       (setq skipped-id-count (1+ skipped-id-count))
+                       (push (list :action 'skip-id :entry entry) day-log))
+                      ((and stored-source stored-synced
+                            (string= stored-synced
+                                     (journelly-denote--compute-synced-hash old-block)))
+                       (journelly-denote--seed-web-link-cache-from-block old-block)
+                       (let* ((ares (journelly-denote--process-entry-assets
+                                     entry source-dir attach-dir dry-run))
+                              (formatted (journelly-denote-format-entry
+                                          entry (plist-get ares :available))))
+                         (setq assets-copied (+ assets-copied (plist-get ares :copied))
+                               assets-resized (+ assets-resized (plist-get ares :resized))
+                               assets-existing (+ assets-existing (plist-get ares :existing))
+                               assets-missing (+ assets-missing (plist-get ares :missing))
+                               warnings (nconc warnings (plist-get ares :warnings)))
+                         (puthash id formatted replacements)
+                         (setq updated-count (1+ updated-count))
+                         (push (list :action 'update
+                                     :entry entry
+                                     :formatted formatted
+                                     :assets (plist-get ares :statuses))
+                               day-log)))
+                      ((or stored-source stored-synced)
+                       (setq conflict-count (1+ conflict-count)
+                             warnings (nconc warnings
+                                             (list (format "Sync Conflict in %s for :JOURNELLY_ID: %s (both Journelly.org and Synced Entry changed); skipped"
+                                                           (file-name-nondirectory existing-path) id))))
+                       (push (list :action 'conflict :entry entry) day-log))
+                      ((journelly-denote--legacy-block-matches-entry-p entry old-block)
+                       (let* ((synced-hash (journelly-denote--compute-synced-hash old-block))
+                              (stamped (journelly-denote--set-block-hashes
+                                        old-block current-source synced-hash)))
+                         (puthash id stamped replacements)
+                         (setq stamped-count (1+ stamped-count))
+                         (push (list :action 'stamp :entry entry) day-log)))
+                      (t
+                       (setq conflict-count (1+ conflict-count)
+                             warnings (nconc warnings
+                                             (list (format "Sync Conflict in %s for :JOURNELLY_ID: %s (legacy Synced Entry differs from Journelly.org); skipped"
+                                                           (file-name-nondirectory existing-path) id))))
+                       (push (list :action 'conflict :entry entry) day-log)))))))
               ('body
                (setq skipped-body-count (1+ skipped-body-count))
                (push (list :action 'skip-body :entry entry) day-log))
@@ -1178,8 +1516,9 @@ daily Denote Journal file is reached."
                              :assets (plist-get ares :statuses))
                        day-log))))))
         (setq to-add (nreverse to-add))
-        (let ((target-path existing-path))
-          (when (and (not dry-run) to-add)
+        (let ((target-path existing-path)
+              (has-replacements (> (hash-table-count replacements) 0)))
+          (when (and (not dry-run) (or has-replacements to-add))
             (setq target-path (or existing-path
                                   (journelly-denote--ensure-day-file
                                    (journelly-denote-entry-timestamp
@@ -1188,8 +1527,14 @@ daily Denote Journal file is reached."
                                   (with-temp-buffer
                                     (insert-file-contents target-path)
                                     (buffer-string))))
-                   (merged (journelly-denote-merge-org-text base-text to-add)))
-              (journelly-denote--write-file target-path merged)))
+                   (after-repl (if has-replacements
+                                   (journelly-denote--replace-blocks-in-org-text
+                                    base-text replacements)
+                                 base-text))
+                   (final-text (if to-add
+                                   (journelly-denote-merge-org-text after-repl to-add)
+                                 after-repl)))
+              (journelly-denote--write-file target-path final-text)))
           (push (list :date date
                       :existing (and existing-path t)
                       :path target-path
@@ -1205,6 +1550,9 @@ daily Denote Journal file is reached."
      :stopped-at-id (plist-get selection :stopped-at-id)
      :days-planned (nreverse days-planned)
      :added-count added-count
+     :updated-count updated-count
+     :conflict-count conflict-count
+     :stamped-count stamped-count
      :skipped-id-count skipped-id-count
      :skipped-body-count skipped-body-count
      :assets-copied assets-copied
@@ -1244,13 +1592,24 @@ daily Denote Journal file is reached."
                   (if dry-run "to add" "added ")
                   (journelly-denote-report-added-count report))
           lines)
-    (push (format "Skipped (ID):    %d"
+    (push (format "Entries %s: %d"
+                  (if dry-run "to update" "updated  ")
+                  (journelly-denote-report-updated-count report))
+          lines)
+    (push (format "Sync conflicts:    %d"
+                  (journelly-denote-report-conflict-count report))
+          lines)
+    (push (format "Legacy %s:  %d"
+                  (if dry-run "to stamp" "stamped ")
+                  (journelly-denote-report-stamped-count report))
+          lines)
+    (push (format "Skipped (ID):      %d"
                   (journelly-denote-report-skipped-id-count report))
           lines)
-    (push (format "Skipped (body):  %d"
+    (push (format "Skipped (body):    %d"
                   (journelly-denote-report-skipped-body-count report))
           lines)
-    (push (format "Assets:          %d resized, %d copied, %d existing, %d missing"
+    (push (format "Assets:            %d resized, %d copied, %d existing, %d missing"
                   (journelly-denote-report-assets-resized report)
                   (journelly-denote-report-assets-copied report)
                   (journelly-denote-report-assets-existing report)
@@ -1286,12 +1645,24 @@ daily Denote Journal file is reached."
                (push (format "  + %s" preview) lines)
                (dolist (asset (plist-get item :assets))
                  (push (format "      asset [%s]: %s" (cdr asset) (car asset)) lines)))
+              ('update
+               (push (format "  ~ %s" preview) lines)
+               (dolist (asset (plist-get item :assets))
+                 (push (format "      asset [%s]: %s" (cdr asset) (car asset)) lines)))
+              ('conflict
+               (push (format "  ! (conflict) %s %s"
+                             (journelly-denote-entry-time entry) preview)
+                     lines))
+              ('stamp
+               (push (format "  # (stamp)    %s %s"
+                             (journelly-denote-entry-time entry) preview)
+                     lines))
               ('skip-id
-               (push (format "  = (id)   %s %s"
+               (push (format "  = (id)       %s %s"
                              (journelly-denote-entry-time entry) preview)
                      lines))
               ('skip-body
-               (push (format "  = (body) %s %s"
+               (push (format "  = (body)     %s %s"
                              (journelly-denote-entry-time entry) preview)
                      lines)))))))
     (string-join (nreverse lines) "\n")))
@@ -1311,9 +1682,12 @@ daily Denote Journal file is reached."
 ;;;###autoload
 (defun journelly-denote-preview (&optional full-scan)
   "Preview what syncing `Journelly.org' would change without writing.
-Runs incrementally from newest to oldest and stops at the first already-synced
-`:JOURNELLY_ID:'.  Use `journelly-denote-preview-all' (or pass
-prefix argument FULL-SCAN) to inspect all entries."
+When `journelly-denote-update-existing' is non-nil, scans incrementally from
+newest to oldest and stops at the first already-synced `:JOURNELLY_ID:'
+strictly older than `today - journelly-denote-update-lookback-days'.  When nil,
+stops at the first already-synced `:JOURNELLY_ID:'.  Use
+`journelly-denote-preview-all' (or pass prefix argument FULL-SCAN) to inspect
+all entries."
   (interactive "P")
   (let ((report (journelly-denote--run t full-scan)))
     (journelly-denote--show-report-buffer
@@ -1334,11 +1708,15 @@ Full-scan counterpart to `journelly-denote-preview', mirroring
     (journelly-denote--show-report-buffer
      report "*Journelly -> Denote Journal Sync*"))
   (message (concat "Journelly sync (%s, %d/%d checked): "
-                   "+%d entries (%d skipped, %d resized, %d copied, %d missing)")
+                   "+%d added, ~%d updated, !%d conflicts, %d legacy stamped "
+                   "(%d skipped, %d resized, %d copied, %d missing)")
            (if (journelly-denote-report-full-scan report) "full" "incremental")
            (journelly-denote-report-checked-entries report)
            (journelly-denote-report-total-entries report)
            (journelly-denote-report-added-count report)
+           (journelly-denote-report-updated-count report)
+           (journelly-denote-report-conflict-count report)
+           (journelly-denote-report-stamped-count report)
            (+ (journelly-denote-report-skipped-id-count report)
               (journelly-denote-report-skipped-body-count report))
            (journelly-denote-report-assets-resized report)
@@ -1347,10 +1725,13 @@ Full-scan counterpart to `journelly-denote-preview', mirroring
 
 ;;;###autoload
 (defun journelly-denote-sync (&optional dry-run)
-  "Incrementally sync new entries from `Journelly.org' into `denote-journal'.
-Scans from newest to oldest and stops at the first already-synced
-`:JOURNELLY_ID:'.  Use `journelly-denote-sync-all' to scan older
-backdated entries.  With prefix argument DRY-RUN, open a preview buffer."
+  "Incrementally sync entries from `Journelly.org' into `denote-journal'.
+Scans from newest to oldest.  When `journelly-denote-update-existing' is
+non-nil, re-checks entries within `journelly-denote-update-lookback-days' for
+in-place three-way updates and stops only at an already-synced `:JOURNELLY_ID:'
+strictly older than that cutoff.  Use `journelly-denote-sync-all' to scan all
+historical and backdated entries.  With prefix argument DRY-RUN, open a
+preview buffer."
   (interactive "P")
   (if dry-run
       (journelly-denote-preview nil)
@@ -1360,9 +1741,10 @@ backdated entries.  With prefix argument DRY-RUN, open a preview buffer."
 
 ;;;###autoload
 (defun journelly-denote-sync-all (&optional dry-run)
-  "Scan all entries in `Journelly.org' and sync missing ones to `denote-journal'.
-Use this if you backdated or edited an entry below already-synced entries.
-With prefix argument DRY-RUN, open a full-scan preview buffer."
+  "Scan all entries in `Journelly.org' and sync them to `denote-journal'.
+Use this to import older backdated entries or apply edits older than
+`journelly-denote-update-lookback-days'.  With prefix argument DRY-RUN, open a
+full-scan preview buffer."
   (interactive "P")
   (if dry-run
       (journelly-denote-preview t)
@@ -1373,22 +1755,32 @@ With prefix argument DRY-RUN, open a full-scan preview buffer."
 (defun journelly-denote--convert-existing-entry-block (block)
   "Rewrite bare Web Links in Org entry BLOCK if its drawer has `:JOURNELLY_ID:'.
 Leaves `:PROPERTIES:' drawers, Org links, code/example blocks, and verbatim
-spans untouched."
+spans untouched.  When BLOCK matched its stored `:JOURNELLY_SYNCED_HASH:'
+before conversion and changed, recompute and update `:JOURNELLY_SYNCED_HASH:'."
   (let* ((nl (string-search "\n" block))
          (heading (if nl (substring block 0 nl) block))
          (rest (if nl (substring block (1+ nl)) "")))
     (if (and nl
              (string-match
-              "\\`\\([ \t]*:PROPERTIES:[ \t]*\n\\(?:.\\|\n\\)*?[ \t]*:END:[ \t]*\n?\\)"
+              "\\`\\([ \t]*:PROPERTIES:[ \t]*\n\\(?:[^\n]*\n\\)*?[ \t]*:END:[ \t]*\n?\\)"
               rest)
              (string-match-p "^[ \t]*:JOURNELLY_ID:[ \t]+" (match-string 1 rest)))
         (let* ((drawer (match-string 1 rest))
                (body (substring rest (match-end 1)))
+               (stored-synced (journelly-denote--block-property
+                               block "JOURNELLY_SYNCED_HASH"))
+               (was-clean (and stored-synced
+                               (string= stored-synced
+                                        (journelly-denote--compute-synced-hash block))))
                (new-heading (journelly-denote--rewrite-web-links-in-line heading))
                (new-body (if (string-empty-p body)
                              body
-                           (journelly-denote--rewrite-web-links body))))
-          (concat new-heading "\n" drawer new-body))
+                           (journelly-denote--rewrite-web-links body)))
+               (converted (concat new-heading "\n" drawer new-body)))
+          (if (and was-clean (not (string= converted block)))
+              (journelly-denote--update-block-synced-hash
+               converted (journelly-denote--compute-synced-hash converted))
+            converted))
       block)))
 
 (defun journelly-denote--format-backfill-report (res)
@@ -1435,8 +1827,10 @@ Dry-run counterpart to `journelly-denote-convert-existing-links'."
   "Convert bare Web Links in already-synced `:JOURNELLY_ID:' entries.
 Scans existing Denote Journal Org files under `denote-journal-directory' and
 rewrites bare `http://' and `https://' Web Links only inside entries whose
-`:PROPERTIES:' drawer contains `:JOURNELLY_ID:'.  With prefix argument DRY-RUN,
-preview changes without writing files."
+`:PROPERTIES:' drawer contains `:JOURNELLY_ID:'.  When a Synced Entry matched
+its stored `:JOURNELLY_SYNCED_HASH:' before conversion, refreshes that hash so
+later updates do not trigger false Sync Conflicts.  With prefix argument
+DRY-RUN, preview changes without writing files."
   (interactive "P")
   (let* ((dir (journelly-denote--journal-directory))
          (files (when (and dir (file-directory-p dir))

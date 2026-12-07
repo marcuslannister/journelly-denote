@@ -19,3 +19,11 @@ _Avoid_: Attachment URL, local link, media link
 **Web Link**:
 A bare `http://` or `https://` URL in a **Journelly Entry** (standalone or inline in prose) outside existing Org links, code/example blocks, and verbatim markup, converted into an Org `[[url][title]]` link on import.
 _Avoid_: Link, bare link, external asset
+
+**Synced Entry**:
+An Org entry inside a **Denote Journal File** that was imported from a **Journelly Entry** and linked to it by identity.
+_Avoid_: Imported block, journal block, synced note
+
+**Sync Conflict**:
+A state where both a **Journelly Entry** and its **Synced Entry** have changed since the last sync, causing sync to skip the update and report a warning.
+_Avoid_: Merge conflict, edit clash, dirty entry

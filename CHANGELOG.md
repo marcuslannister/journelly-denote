@@ -6,6 +6,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/), and this pro
 
 ## [Unreleased]
 
+### Added
+- Three-way update-on-edit support for **Synced Entries** using in-drawer `:JOURNELLY_SOURCE_HASH:` and `:JOURNELLY_SYNCED_HASH:` fingerprints, updating unmodified entries in place when `Journelly.org` changes while skipping locally edited entries as **Sync Conflicts** with warnings (`#1`).
+- Configurable update settings `journelly-denote-update-existing` (default `t`) and `journelly-denote-update-lookback-days` (default `7`) so `journelly-denote-sync` re-checks recent entries without dropping older unsynced backlogs, while `journelly-denote-sync-all` checks all history.
+- Legacy hashless **Synced Entry** handling that silently stamps baseline fingerprints on matching entries (reported separately from content updates as `# (stamp)`) and flags differing legacy entries as **Sync Conflicts**.
+- Per-entry saved **Web Link** title preservation during updates, automatic `:JOURNELLY_SYNCED_HASH:` refresh on clean entries during `journelly-denote-convert-existing-links`, and ADR `docs/adr/0001-three-way-update-on-edit.md` plus **Synced Entry** / **Sync Conflict** glossary terms.
+
+### Fixed
+- Byte-exact in-place block splicing and chronological merge preserving untouched headers, separators, and trailing whitespace across **Denote Journal Files**, plus fallback chronological sorting for unsorted existing headings.
+- TOCTOU destination re-validation before writing in both `journelly-denote-sync` and `journelly-denote-convert-existing-links`, duplicate `:JOURNELLY_ID:` ambiguity detection, `Journelly.org.assets/` path-traversal boundary enforcement, and opening-type matching for `#+begin_src`/`#+begin_example` blocks.
+
 ## [0.2.0] - 2026-12-06
 
 ### Changed

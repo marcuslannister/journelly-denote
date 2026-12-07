@@ -1591,7 +1591,12 @@ Deleted Journelly Entries and removed attachments stay intact on disk."
                     (let ((warn (car (journelly-denote-report-warnings rep))))
                       (should (string-search (file-name-nondirectory day-file) warn))
                       (should (string-search "2026-12-06" warn)))
-                    (should (member "*Journelly -> Denote Journal Sync*" shown))))
+                    (should (member "*Journelly -> Denote Journal Sync*" shown))
+                    ;; Per-day report must mark the aborted update as aborted, not `~'.
+                    (with-current-buffer "*Journelly -> Denote Journal Sync*"
+                      (let ((text (buffer-string)))
+                        (should (string-search "  ! (aborted)  09:00" text))
+                        (should-not (string-search "  ~ * 09:00" text))))))
                 ;; Concurrent edit must survive intact; stale write was skipped.
                 (let ((disk (with-temp-buffer (insert-file-contents day-file) (buffer-string))))
                   (should (string-search "* 15:00 Concurrent manual note" disk))
@@ -1958,6 +1963,150 @@ Deleted Journelly Entries and removed attachments stay intact on disk."
                                (with-temp-buffer (insert-file-contents day-file) (buffer-string))))))))
       (when-let* ((b (get-buffer "*Journelly -> Denote Journal Convert Links*")))
         (kill-buffer b))
+      (delete-directory tmp t))))
+
+(ert-deftest journelly-denote-test-add-alongside-conflict-preserves-trailing-spaces ()
+  "Adding a new entry on a day with a trailing-space Sync Conflict preserves spaces across retries."
+  (let* ((tmp (make-temp-file "journelly-uoe-addws-" t))
+         (src-file (expand-file-name "Journelly.org" tmp))
+         (journal-dir (expand-file-name "journal/" tmp)))
+    (unwind-protect
+        (progn
+          (make-directory journal-dir t)
+          (with-temp-file src-file
+            (insert "* [2026-12-06 Sun 09:00] @ -\nFirst entry\nLast line\n"))
+          (let ((journelly-denote-source-file src-file)
+                (journelly-denote-image-max-width nil)
+                (journelly-denote-convert-links nil)
+                (denote-directory journal-dir)
+                (denote-journal-directory journal-dir)
+                (denote-journal-keyword "journal")
+                (denote-journal-title-format "")
+                (denote-file-type 'org))
+            (cl-letf (((symbol-function 'current-time)
+                       (lambda () (journelly-denote-test--time 2026 12 7)))
+                      ((symbol-function 'display-buffer) (lambda (&rest _) nil)))
+              (should (= (journelly-denote-report-added-count (journelly-denote-sync)) 1))
+              (let* ((day-file (car (directory-files journal-dir t "^20261206T.*__journal\\.org\\'")))
+                     (disk (with-temp-buffer (insert-file-contents day-file) (buffer-string))))
+                ;; Append two trailing spaces to 09:00's last body line and add a manual entry with trailing spaces.
+                (with-temp-file day-file
+                  (insert (string-replace "Last line\n" "Last line  \n" disk)
+                          "\n* 11:00 Manual note  \n"))
+                ;; Edit 09:00 AND add a brand-new 10:00 entry on the same day.
+                (with-temp-file src-file
+                  (insert "* [2026-12-06 Sun 10:00] @ -\nSecond entry added\n"
+                          "* [2026-12-06 Sun 09:00] @ -\nFirst entry\nLast line edited on phone\n"))
+
+                ;; Run 1: adds 10:00, flags 09:00 as Sync Conflict, preserves both sets of trailing spaces.
+                (let ((r1 (journelly-denote-sync-all)))
+                  (should (= (journelly-denote-report-added-count r1) 1))
+                  (should (= (journelly-denote-report-updated-count r1) 0))
+                  (should (= (journelly-denote-report-conflict-count r1) 1)))
+                (let ((after1 (with-temp-buffer (insert-file-contents day-file) (buffer-string))))
+                  (should (string-search "* 10:00 Second entry added\n" after1))
+                  (should (string-search "Last line  \n" after1))
+                  (should (string-search "* 11:00 Manual note  \n" after1))
+                  (should-not (string-search "Last line edited on phone" after1)))
+
+                ;; Run 2: MUST STILL flag 09:00 as Sync Conflict and preserve all trailing spaces!
+                (let ((r2 (journelly-denote-sync-all)))
+                  (should (= (journelly-denote-report-added-count r2) 0))
+                  (should (= (journelly-denote-report-updated-count r2) 0))
+                  (should (= (journelly-denote-report-conflict-count r2) 1)))
+                (let ((after2 (with-temp-buffer (insert-file-contents day-file) (buffer-string))))
+                  (should (string-search "Last line  \n" after2))
+                  (should (string-search "* 11:00 Manual note  \n" after2))
+                  (should-not (string-search "Last line edited on phone" after2)))))))
+      (when-let* ((b (get-buffer "*Journelly -> Denote Journal Sync*")))
+        (kill-buffer b))
+      (delete-directory tmp t))))
+
+(ert-deftest journelly-denote-test-convert-existing-links-toctou-skips-write ()
+  "Converting existing Web Links skips writing and warns if the file changes during title lookup."
+  (let* ((tmp (make-temp-file "journelly-uoe-conv-toctou-" t))
+         (src-file (expand-file-name "Journelly.org" tmp))
+         (journal-dir (expand-file-name "journal/" tmp))
+         (url "https://example.com/slow-backfill")
+         (shown nil))
+    (unwind-protect
+        (progn
+          (make-directory journal-dir t)
+          (with-temp-file src-file
+            (insert (format "* [2026-12-06 Sun 09:00] @ -\nCheck %s\n" url)))
+          (let ((journelly-denote-source-file src-file)
+                (journelly-denote-image-max-width nil)
+                (journelly-denote-convert-links nil)
+                (denote-directory journal-dir)
+                (denote-journal-directory journal-dir)
+                (denote-journal-keyword "journal")
+                (denote-journal-title-format "")
+                (denote-file-type 'org))
+            (cl-letf (((symbol-function 'current-time)
+                       (lambda () (journelly-denote-test--time 2026 12 7)))
+                      ((symbol-function 'display-buffer)
+                       (lambda (buf &rest _) (push (buffer-name buf) shown) nil)))
+              (should (= (journelly-denote-report-added-count (journelly-denote-sync)) 1))
+              (let ((day-file (car (directory-files journal-dir t "^20261206T.*__journal\\.org\\'"))))
+                (setq shown nil)
+                (cl-letf (((symbol-function 'journelly-denote--fetch-web-link-title)
+                           (lambda (_u)
+                             (let ((existing (with-temp-buffer
+                                               (insert-file-contents day-file)
+                                               (buffer-string))))
+                               (with-temp-file day-file
+                                 (insert existing "* 16:00 Concurrent manual entry\n")))
+                             (cons "Fetched Backfill Title" nil))))
+                  (let ((res (journelly-denote-convert-existing-links nil)))
+                    (should (= (plist-get res :files-updated) 0))
+                    (should (= (plist-get res :entries-updated) 0))
+                    (should (null (plist-get res :changes)))
+                    (should (= (length (plist-get res :warnings)) 1))
+                    (should (string-search (file-name-nondirectory day-file)
+                                           (car (plist-get res :warnings))))
+                    (should (member "*Journelly -> Denote Journal Convert Links*" shown))))
+                (let ((disk (with-temp-buffer (insert-file-contents day-file) (buffer-string))))
+                  (should (string-search "* 16:00 Concurrent manual entry" disk))
+                  (should (string-search (format "* 09:00 Check %s\n" url) disk))
+                  (should-not (string-search "Fetched Backfill Title" disk)))))))
+      (when-let* ((b (get-buffer "*Journelly -> Denote Journal Convert Links*")))
+        (kill-buffer b))
+      (delete-directory tmp t))))
+
+(ert-deftest journelly-denote-test-mismatched-end-src-inside-example-does-not-stop-sync ()
+  "A literal `#+end_src' inside `#+begin_example' does not close the example block early."
+  (let* ((tmp (make-temp-file "journelly-uoe-blktype-" t))
+         (src-file (expand-file-name "Journelly.org" tmp))
+         (journal-dir (expand-file-name "journal/" tmp))
+         (day6 (expand-file-name "20261206T080000__journal.org" journal-dir)))
+    (unwind-protect
+        (progn
+          (make-directory journal-dir t)
+          (with-temp-file day6
+            (insert "#+title:\n#+filetags:   :journal:\n\n"
+                    "* 08:00 Example block containing literal end_src\n"
+                    "#+begin_example\n"
+                    "#+end_src\n"
+                    ":PROPERTIES:\n"
+                    ":JOURNELLY_ID: 2026-12-06T09:00\n"
+                    ":END:\n"
+                    "#+end_example\n"))
+          (with-temp-file src-file
+            (insert "* [2026-12-06 Sun 09:00] @ -\nUnsynced day 6 entry\n"
+                    "* [2026-12-05 Sat 08:00] @ -\nUnsynced day 5 entry\n"))
+          (let ((journelly-denote-source-file src-file)
+                (journelly-denote-image-max-width nil)
+                (journelly-denote-convert-links nil)
+                (denote-directory journal-dir)
+                (denote-journal-directory journal-dir)
+                (denote-journal-keyword "journal")
+                (denote-journal-title-format "")
+                (denote-file-type 'org))
+            (cl-letf (((symbol-function 'current-time)
+                       (lambda () (journelly-denote-test--time 2026 12 20))))
+              (let ((rep (journelly-denote-sync)))
+                (should (= (journelly-denote-report-added-count rep) 2))
+                (should (null (journelly-denote-report-stopped-at-id rep)))))))
       (delete-directory tmp t))))
 
 (provide 'journelly-denote-test)

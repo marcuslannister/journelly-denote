@@ -213,14 +213,6 @@ re-check only today's entries during incremental sync; use
   body
   assets)
 
-(cl-defstruct (journelly-denote--merge-item
-               (:constructor journelly-denote--make-merge-item))
-  "Sortable entry block used while merging into an existing Org daily file."
-  minutes
-  origin
-  index
-  text)
-
 (cl-defstruct (journelly-denote--web-link-state
                (:constructor journelly-denote--make-web-link-state))
   "Per-run cache and failure warning accumulator for Web Link title lookups."
@@ -536,26 +528,32 @@ same URL earlier in the run.")
   '((?\) . ?\() (?\] . ?\[) (?\} . ?\{))
   "Alist mapping closing delimiters to their matching opening delimiters.")
 
+(defun journelly-denote--next-org-block-state (line block-type)
+  "Update Org source/example BLOCK-TYPE (`src', `example', or nil) for LINE."
+  (let ((low (downcase (string-trim line))))
+    (cond
+     ((null block-type)
+      (cond
+       ((string-prefix-p "#+begin_src" low) 'src)
+       ((string-prefix-p "#+begin_example" low) 'example)
+       (t nil)))
+     ((and (eq block-type 'src) (string-prefix-p "#+end_src" low))
+      nil)
+     ((and (eq block-type 'example) (string-prefix-p "#+end_example" low))
+      nil)
+     (t block-type))))
+
 (defun journelly-denote--map-lines-outside-blocks (text fn)
   "Apply FN to lines of TEXT outside `#+begin_src' and `#+begin_example' blocks."
   (let ((lines (split-string text "\n"))
-        (in-block nil)
+        (block-type nil)
         (out nil))
     (dolist (line lines)
-      (let ((low (downcase (string-trim line))))
-        (cond
-         ((or (string-prefix-p "#+begin_src" low)
-              (string-prefix-p "#+begin_example" low))
-          (setq in-block t)
-          (push line out))
-         ((or (string-prefix-p "#+end_src" low)
-              (string-prefix-p "#+end_example" low))
-          (setq in-block nil)
-          (push line out))
-         (in-block
-          (push line out))
-         (t
-          (push (funcall fn line) out)))))
+      (let ((next-type (journelly-denote--next-org-block-state line block-type)))
+        (if (or block-type next-type)
+            (push line out)
+          (push (funcall fn line) out))
+        (setq block-type next-type)))
     (mapconcat #'identity (nreverse out) "\n")))
 
 (defun journelly-denote--split-url-trailing (raw-url)
@@ -1199,26 +1197,21 @@ inside `#+begin_src' or `#+begin_example' blocks stay attached to their entry."
         (header-lines nil)
         (blocks nil)
         (current nil)
-        (in-block nil))
+        (block-type nil))
     (dolist (line lines)
-      (let ((low (downcase (string-trim line))))
+      (let ((next-type (journelly-denote--next-org-block-state line block-type)))
         (cond
-         ((or (string-prefix-p "#+begin_src" low)
-              (string-prefix-p "#+begin_example" low))
-          (setq in-block t)
+         ((or block-type next-type)
           (if current (push line current) (push line header-lines)))
-         ((or (string-prefix-p "#+end_src" low)
-              (string-prefix-p "#+end_example" low))
-          (setq in-block nil)
-          (if current (push line current) (push line header-lines)))
-         ((and (not in-block) (string-prefix-p "* " line))
+         ((string-prefix-p "* " line)
           (when current
             (push (nreverse current) blocks))
           (setq current (list line)))
          (current
           (push line current))
          (t
-          (push line header-lines)))))
+          (push line header-lines)))
+        (setq block-type next-type)))
     (when current
       (push (nreverse current) blocks))
     (let ((header (string-trim-right (mapconcat #'identity (nreverse header-lines) "\n")))
@@ -1279,7 +1272,7 @@ on content lines).  Level-1 `* ' lines inside `#+begin_src' or `#+begin_example'
 blocks stay attached to their enclosing block."
   (let ((len (length text))
         (pos 0)
-        (in-block nil)
+        (block-type nil)
         (header-end (length text))
         (starts nil))
     (while (< pos len)
@@ -1288,18 +1281,13 @@ blocks stay attached to their enclosing block."
              (next-pos (if nl (1+ nl) len))
              (raw-line (substring text pos line-end))
              (line (string-remove-suffix "\r" raw-line))
-             (low (downcase (string-trim line))))
-        (cond
-         ((or (string-prefix-p "#+begin_src" low)
-              (string-prefix-p "#+begin_example" low))
-          (setq in-block t))
-         ((or (string-prefix-p "#+end_src" low)
-              (string-prefix-p "#+end_example" low))
-          (setq in-block nil))
-         ((and (not in-block) (string-prefix-p "* " line))
+             (next-type (journelly-denote--next-org-block-state line block-type)))
+        (when (and (null block-type) (null next-type)
+                   (string-prefix-p "* " line))
           (unless starts (setq header-end pos))
-          (push pos starts)))
-        (setq pos next-pos)))
+          (push pos starts))
+        (setq block-type next-type
+              pos next-pos)))
     (setq starts (nreverse starts))
     (let ((blocks nil)
           (rest starts))
@@ -1343,7 +1331,7 @@ RANGE-REPLACEMENTS is a list of (START END NEW-TEXT) non-overlapping ranges."
 Return a list of plists with `:kind' `displaced', `:id', `:source-hash',
 and `:synced-hash'."
   (let ((lines (split-string (journelly-denote--normalize-newlines text) "\n"))
-        (in-code nil)
+        (block-type nil)
         (in-drawer nil)
         (drawer-props nil)
         (results nil)
@@ -1361,16 +1349,12 @@ and `:synced-hash'."
                 (setq drawer-props nil
                       in-drawer nil)))
       (dolist (line lines)
-        (let ((low (downcase (string-trim line))))
+        (let ((next-type (journelly-denote--next-org-block-state line block-type)))
           (cond
-           ((or (string-prefix-p "#+begin_src" low)
-                (string-prefix-p "#+begin_example" low))
-            (when in-drawer (flush-drawer))
-            (setq in-code t))
-           ((or (string-prefix-p "#+end_src" low)
-                (string-prefix-p "#+end_example" low))
-            (setq in-code nil))
-           (in-code nil)
+           ((and (null block-type) next-type)
+            (when in-drawer (flush-drawer)))
+           ((or block-type next-type)
+            nil)
            ((string-match-p "^[ \t]*:PROPERTIES:[ \t]*$" line)
             (when in-drawer (flush-drawer))
             (setq in-drawer t
@@ -1387,7 +1371,8 @@ and `:synced-hash'."
                         :id (string-trim (match-string 1 line))
                         :source-hash nil
                         :synced-hash nil)
-                  results)))))
+                  results)))
+          (setq block-type next-type)))
       (when in-drawer (flush-drawer)))
     (nreverse results)))
 
@@ -1453,40 +1438,58 @@ blocks) via optional precomputed ID-INDEX."
        (t nil)))))
 
 (defun journelly-denote-merge-org-text (existing-text new-items)
-  "Merge NEW-ITEMS chronologically into Denote Journal Org EXISTING-TEXT.
-NEW-ITEMS is a list of (HHMM . FORMATTED-ENTRY-STRING)."
-  (let* ((split (journelly-denote--split-org-journal existing-text))
-         (header (car split))
-         (combined nil)
-         (idx 0))
-    (dolist (item (cdr split))
-      (push (journelly-denote--make-merge-item
-             :minutes (car item) :origin 0 :index idx :text (cdr item))
-            combined)
-      (setq idx (1+ idx)))
-    (setq idx 0)
-    (dolist (item new-items)
-      (push (journelly-denote--make-merge-item
-             :minutes (journelly-denote--time-to-minutes (car item))
-             :origin 1 :index idx :text (cdr item))
-            combined)
-      (setq idx (1+ idx)))
-    (setq combined
-          (sort combined
-                (lambda (a b)
-                  (let ((ma (journelly-denote--merge-item-minutes a))
-                        (mb (journelly-denote--merge-item-minutes b))
-                        (oa (journelly-denote--merge-item-origin a))
-                        (ob (journelly-denote--merge-item-origin b)))
-                    (cond
-                     ((/= ma mb) (< ma mb))
-                     ((/= oa ob) (< oa ob))
-                     (t (< (journelly-denote--merge-item-index a)
-                           (journelly-denote--merge-item-index b))))))))
-    (let ((body (mapconcat #'journelly-denote--merge-item-text combined "\n")))
-      (if (string-empty-p body)
-          (concat header "\n")
-        (concat header "\n\n" body "\n")))))
+  "Insert NEW-ITEMS chronologically into Denote Journal Org EXISTING-TEXT.
+NEW-ITEMS is a list of (HHMM . FORMATTED-ENTRY-STRING).  Preserves the file
+header and every untouched block byte-for-byte."
+  (if (null new-items)
+      existing-text
+    (let* ((scanned (journelly-denote--scan-org-journal-blocks existing-text))
+           (blocks (plist-get scanned :blocks))
+           (indexed nil)
+           (idx 0))
+      (dolist (item new-items)
+        (push (list (journelly-denote--time-to-minutes (car item)) idx (cdr item))
+              indexed)
+        (setq idx (1+ idx)))
+      (setq indexed
+            (sort indexed
+                  (lambda (a b)
+                    (if (/= (nth 0 a) (nth 0 b))
+                        (< (nth 0 a) (nth 0 b))
+                      (< (nth 1 a) (nth 1 b))))))
+      (if (null blocks)
+          (let ((body (mapconcat (lambda (x) (nth 2 x)) indexed "\n")))
+            (cond
+             ((string-empty-p existing-text)
+              (concat body "\n"))
+             ((string-suffix-p "\n\n" existing-text)
+              (concat existing-text body "\n"))
+             ((string-suffix-p "\n" existing-text)
+              (concat existing-text "\n" body "\n"))
+             (t
+              (concat existing-text "\n\n" body "\n"))))
+        (let ((groups (make-hash-table :test #'eql))
+              (len (length existing-text))
+              (replacements nil))
+          (dolist (item indexed)
+            (let* ((mins (nth 0 item))
+                   (text (nth 2 item))
+                   (before (cl-find-if (lambda (blk)
+                                         (> (plist-get blk :minutes) mins))
+                                       blocks))
+                   (pos (if before (plist-get before :start) len)))
+              (puthash pos (nconc (gethash pos groups) (list text)) groups)))
+          (maphash
+           (lambda (pos texts)
+             (let* ((joined (mapconcat #'identity texts "\n"))
+                    (insert-str
+                     (if (= pos len)
+                         (concat (if (string-suffix-p "\n" existing-text) "" "\n")
+                                 joined "\n")
+                       (concat joined "\n"))))
+               (push (list pos pos insert-str) replacements)))
+           groups)
+          (journelly-denote--replace-block-ranges existing-text replacements))))))
 
 ;;;; Denote Journal lookup and writing
 
@@ -1866,7 +1869,13 @@ at the first already-synced `:JOURNELLY_ID:' strictly older than that cutoff."
                 (let* ((base-text (journelly-denote--read-file-text target-path))
                        (final-text (journelly-denote-merge-org-text base-text to-add)))
                   (journelly-denote--write-file target-path final-text))))))
-          (unless write-aborted
+          (if write-aborted
+              (setq day-log
+                    (mapcar (lambda (item)
+                              (if (memq (plist-get item :action) '(add update stamp))
+                                  (plist-put (copy-sequence item) :action 'aborted)
+                                item))
+                            day-log))
             (setq added-count (+ added-count day-added)
                   updated-count (+ updated-count day-updated)
                   stamped-count (+ stamped-count day-stamped)))
@@ -1986,6 +1995,10 @@ at the first already-synced `:JOURNELLY_ID:' strictly older than that cutoff."
                  (push (format "      asset [%s]: %s" (cdr asset) (car asset)) lines)))
               ('conflict
                (push (format "  ! (conflict) %s %s"
+                             (journelly-denote-entry-time entry) preview)
+                     lines))
+              ('aborted
+               (push (format "  ! (aborted)  %s %s"
                              (journelly-denote-entry-time entry) preview)
                      lines))
               ('stamp
@@ -2179,28 +2192,43 @@ DRY-RUN, preview changes without writing files."
           (journelly-denote--make-web-link-state))
          (files-updated 0)
          (entries-updated 0)
-         (changes nil))
+         (changes nil)
+         (toctou-warnings nil))
     (dolist (path files)
       (let* ((orig (journelly-denote--read-file-text path))
              (scanned (journelly-denote--scan-org-journal-blocks orig))
              (range-replacements nil)
-             (updated-headings nil))
+             (updated-headings nil)
+             (file-entries-updated 0))
         (dolist (blk (plist-get scanned :blocks))
           (let* ((old-text (plist-get blk :text))
                  (new-text (journelly-denote--convert-existing-entry-block old-text)))
             (unless (string= old-text new-text)
-              (setq entries-updated (1+ entries-updated))
+              (setq file-entries-updated (1+ file-entries-updated))
               (push (car (split-string new-text "\n")) updated-headings)
               (push (list (plist-get blk :start) (plist-get blk :end) new-text)
                     range-replacements))))
         (when range-replacements
-          (setq files-updated (1+ files-updated))
-          (push (cons path (nreverse updated-headings)) changes)
-          (unless dry-run
-            (journelly-denote--write-file
-             path (journelly-denote--replace-block-ranges orig range-replacements))))))
-    (let* ((warnings (nreverse (journelly-denote--web-link-state-warnings
-                                journelly-denote--active-web-link-state)))
+          (if dry-run
+              (progn
+                (setq files-updated (1+ files-updated)
+                      entries-updated (+ entries-updated file-entries-updated))
+                (push (cons path (nreverse updated-headings)) changes))
+            (let ((live (when (or (get-file-buffer path)
+                                  (file-exists-p path))
+                          (journelly-denote--read-file-text path))))
+              (if (not (equal live orig))
+                  (push (format "Skipped writing %s: file changed during Web Link conversion; re-run to apply changes"
+                                (file-name-nondirectory path))
+                        toctou-warnings)
+                (journelly-denote--write-file
+                 path (journelly-denote--replace-block-ranges orig range-replacements))
+                (setq files-updated (1+ files-updated)
+                      entries-updated (+ entries-updated file-entries-updated))
+                (push (cons path (nreverse updated-headings)) changes)))))))
+    (let* ((warnings (nconc (nreverse (journelly-denote--web-link-state-warnings
+                                       journelly-denote--active-web-link-state))
+                            (nreverse toctou-warnings)))
            (res (list :dry-run (and dry-run t)
                       :journal-dir dir
                       :files-scanned (length files)

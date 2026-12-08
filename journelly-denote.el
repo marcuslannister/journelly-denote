@@ -2,7 +2,7 @@
 
 ;; Copyright (C) 2026
 
-;; Version: 0.2.0
+;; Version: 0.3.0
 ;; URL: https://github.com/marcuslannister/journelly-denote
 ;; Package-Requires: ((emacs "29.1") (denote "4.0.0") (denote-journal "0.2.0"))
 ;; Keywords: outlines, files, convenience

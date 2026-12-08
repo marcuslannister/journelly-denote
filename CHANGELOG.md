@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/), and this pro
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-07
+
 ### Added
 - Three-way update-on-edit support for **Synced Entries** using in-drawer `:JOURNELLY_SOURCE_HASH:` and `:JOURNELLY_SYNCED_HASH:` fingerprints, updating unmodified entries in place when `Journelly.org` changes while skipping locally edited entries as **Sync Conflicts** with warnings (`#1`).
 - Configurable update settings `journelly-denote-update-existing` (default `t`) and `journelly-denote-update-lookback-days` (default `7`) so `journelly-denote-sync` re-checks recent entries without dropping older unsynced backlogs, while `journelly-denote-sync-all` checks all history.

@@ -6,6 +6,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/), and this pro
 
 ## [Unreleased]
 
+### Fixed
+- **Web Links** to `x.com` and `twitter.com` posts now get the author and post text as their title instead of `X`, by requesting the page as a link-preview bot, with a limit of 80 characters; when X still returns only `X`, the URL stays bare with a warning.
+
 ## [0.3.0] - 2026-12-07
 
 ### Added

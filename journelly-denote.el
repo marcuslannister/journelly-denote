@@ -663,12 +663,19 @@ preserving balanced parentheses and brackets inside the URL."
   (let ((escaped-url (replace-regexp-in-string "[][]" "\\\\\\&" url)))
     (format "[[%s][%s]]" escaped-url title)))
 
+(defconst journelly-denote--x-url-regexp
+  "\\`https?://\\(?:\\(?:www\\|mobile\\)\\.\\)?\\(?:x\\|twitter\\)\\.com\\(?:[/:?#]\\|\\'\\)"
+  "Regexp matching URLs on X, which sends post titles only to link-preview bots.")
+
 (defun journelly-denote--fetch-web-link-title (url)
   "Fetch HTML title for URL via `url-retrieve-synchronously'.
 Return a cons (TITLE . FAILURE-REASON) where TITLE is a non-empty string on
 success, or nil with a human-readable FAILURE-REASON string on failure."
   (save-match-data
     (let* ((url-show-status nil)
+           (x-url (let ((case-fold-search t))
+                    (string-match-p journelly-denote--x-url-regexp url)))
+           (url-user-agent (if x-url "Twitterbot/1.0" url-user-agent))
            (err-msg nil)
            (buf (condition-case err
                     (url-retrieve-synchronously
@@ -703,9 +710,14 @@ success, or nil with a human-readable FAILURE-REASON string on failure."
                            (coding (journelly-denote--charset-to-coding charset))
                            (html (decode-coding-string body-bytes coding))
                            (title (journelly-denote--extract-html-title html)))
-                      (if title
-                          (cons title nil)
-                        (cons nil "no HTML title found"))))))))
+                      (cond
+                       ((null title) (cons nil "no HTML title found"))
+                       ((and x-url (string= title "X"))
+                        (cons nil "X returned no post title"))
+                       ;; X puts the whole post in the title.
+                       ((and x-url (> (length title) 80))
+                        (cons (concat (substring title 0 79) "…") nil))
+                       (t (cons title nil)))))))))
           (kill-buffer buf))))))
 
 (defun journelly-denote--resolve-web-link-title (url)

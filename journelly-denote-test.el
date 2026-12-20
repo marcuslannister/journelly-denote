@@ -524,6 +524,37 @@ When CONTENT-TYPE is nil, omit the `Content-Type' header."
                          "https://example.com/c"
                          "https://example.com/d")))))))
 
+(ert-deftest journelly-denote-test-fetch-x-title-as-link-preview-bot ()
+  "For X only: use the bot user agent, reject the title \"X\", and limit the length."
+  (let ((url-user-agent "default-agent")
+        (title nil))
+    (cl-letf (((symbol-function 'url-retrieve-synchronously)
+               (lambda (&rest _)
+                 (journelly-denote-test--http-buffer
+                  "200 OK" "text/html; charset=utf-8"
+                  (format "<title>%s</title>" (or title url-user-agent))))))
+      (dolist (url '("https://x.com/a/status/1?s=12" "https://X.com/a"
+                     "https://www.x.com/a" "https://mobile.twitter.com/a/status/1"))
+        (should (equal (journelly-denote--fetch-web-link-title url)
+                       '("Twitterbot/1.0"))))
+      (dolist (url '("https://netflix.com/a" "https://x.com.example.org/a"
+                     "https://example.com/?u=https://x.com/a"))
+        (should (equal (journelly-denote--fetch-web-link-title url)
+                       '("default-agent"))))
+      (setq title "X")
+      (should (equal (journelly-denote--fetch-web-link-title "https://x.com/a/status/1")
+                     '(nil . "X returned no post title")))
+      (should (equal (journelly-denote--fetch-web-link-title "https://example.com/x")
+                     '("X")))
+      (setq title (make-string 80 ?a))
+      (should (equal (journelly-denote--fetch-web-link-title "https://x.com/a/status/1")
+                     (list title)))
+      (setq title (make-string 81 ?a))
+      (should (equal (journelly-denote--fetch-web-link-title "https://x.com/a/status/1")
+                     (list (concat (make-string 79 ?a) "…"))))
+      (should (equal (journelly-denote--fetch-web-link-title "https://example.com/x")
+                     (list title))))))
+
 (ert-deftest journelly-denote-test-format-html-charset-og-entities-and-validation ()
   "Decode GB18030 meta charset, og:title fallback, entities, brackets; reject 404/non-HTML."
   (let* ((gbk-url "https://example.com/gbk")

@@ -6,6 +6,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/), and this pro
 
 ## [Unreleased]
 
+### Fixed
+- The `x.com` and `twitter.com` title rules now follow redirects: a short link to an X post gets its real title, and a page that X redirects to keeps its own title and gets the normal user agent. Only the exact host name counts as X.
+
 ## [0.3.1] - 2026-12-20
 
 ### Fixed

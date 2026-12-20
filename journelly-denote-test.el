@@ -524,36 +524,84 @@ When CONTENT-TYPE is nil, omit the `Content-Type' header."
                          "https://example.com/c"
                          "https://example.com/d")))))))
 
+(defun journelly-denote-test--fetch-via-proxy (url title &optional target)
+  "Fetch the title of URL through a local HTTP proxy that serves TITLE.
+When TARGET is non-nil, the proxy first redirects URL to TARGET.
+Return (RESULT . AGENTS), where AGENTS has the user agent of each request."
+  (url-do-setup)
+  (let* ((agents nil)
+         (server
+          (make-network-process
+           :name "test-proxy" :server t :host "127.0.0.1" :service t :noquery t
+           :coding 'binary
+           :filter
+           (lambda (proc chunk)
+             (let ((request (concat (process-get proc 'request) chunk))
+                   (case-fold-search t))
+               (process-put proc 'request request)
+               (when (string-search "\r\n\r\n" request)
+                 (push (and (string-match "^User-Agent: \\([^\r\n]*\\)" request)
+                            (match-string 1 request))
+                       agents)
+                 (process-send-string
+                  proc
+                  (if (and target (null (cdr agents)))
+                      (format "HTTP/1.1 302 Found\r\nLocation: %s\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                              target)
+                    (let ((body (format "<title>%s</title>" title)))
+                      (format "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s"
+                              (length body) body))))
+                 (process-send-eof proc))))))
+         (url-proxy-services
+          `(("http" . ,(format "127.0.0.1:%d" (process-contact server :service))))))
+    (unwind-protect
+        (let ((result (journelly-denote--fetch-web-link-title url)))
+          (cons result (nreverse agents)))
+      (delete-process server))))
+
 (ert-deftest journelly-denote-test-fetch-x-title-as-link-preview-bot ()
   "For X only: use the bot user agent, reject the title \"X\", and limit the length."
   (let ((url-user-agent "default-agent")
-        (title nil))
-    (cl-letf (((symbol-function 'url-retrieve-synchronously)
-               (lambda (&rest _)
-                 (journelly-denote-test--http-buffer
-                  "200 OK" "text/html; charset=utf-8"
-                  (format "<title>%s</title>" (or title url-user-agent))))))
-      (dolist (url '("https://x.com/a/status/1?s=12" "https://X.com/a"
-                     "https://www.x.com/a" "https://mobile.twitter.com/a/status/1"))
-        (should (equal (journelly-denote--fetch-web-link-title url)
-                       '("Twitterbot/1.0"))))
-      (dolist (url '("https://netflix.com/a" "https://x.com.example.org/a"
-                     "https://example.com/?u=https://x.com/a"))
-        (should (equal (journelly-denote--fetch-web-link-title url)
-                       '("default-agent"))))
-      (setq title "X")
-      (should (equal (journelly-denote--fetch-web-link-title "https://x.com/a/status/1")
-                     '(nil . "X returned no post title")))
-      (should (equal (journelly-denote--fetch-web-link-title "https://example.com/x")
-                     '("X")))
-      (setq title (make-string 80 ?a))
-      (should (equal (journelly-denote--fetch-web-link-title "https://x.com/a/status/1")
-                     (list title)))
-      (setq title (make-string 81 ?a))
-      (should (equal (journelly-denote--fetch-web-link-title "https://x.com/a/status/1")
-                     (list (concat (make-string 79 ?a) "…"))))
-      (should (equal (journelly-denote--fetch-web-link-title "https://example.com/x")
-                     (list title))))))
+        (bot "Twitterbot/1.0")
+        (no-title '(nil . "X returned no post title"))
+        (long (make-string 81 ?a)))
+    (dolist (url '("http://x.com/a/status/1?s=12" "http://X.com/a" "http://x.com:80/a"
+                   "http://www.x.com/a" "http://mobile.twitter.com/a/status/1"))
+      (should (equal (journelly-denote-test--fetch-via-proxy url "X")
+                     (list no-title bot))))
+    (dolist (url '("http://netflix.com/a" "http://x.com.example.org/a"
+                   "http://example.com/?u=http://x.com/a" "http://x.com:443@example.org/a"))
+      (should (equal (journelly-denote-test--fetch-via-proxy url "X")
+                     '(("X") "default-agent"))))
+    (should (equal (car (journelly-denote-test--fetch-via-proxy
+                         "http://x.com/a" (substring long 1)))
+                   (list (substring long 1))))
+    (should (equal (car (journelly-denote-test--fetch-via-proxy "http://x.com/a" long))
+                   (list (concat (substring long 2) "…"))))
+    (should (equal (car (journelly-denote-test--fetch-via-proxy "http://example.com/a" long))
+                   (list long)))))
+
+(ert-deftest journelly-denote-test-fetch-title-follows-redirects-to-and-from-x ()
+  "The user agent fits each request, and the title rules fit the final address."
+  (let ((url-user-agent "default-agent"))
+    (should (equal (journelly-denote-test--fetch-via-proxy
+                    "http://example.org/a" "X" "http://x.com/a")
+                   '((nil . "X returned no post title") "default-agent" "Twitterbot/1.0")))
+    (should (equal (journelly-denote-test--fetch-via-proxy
+                    "http://x.com/a" "X" "http://example.org/a")
+                   '(("X") "Twitterbot/1.0" "default-agent")))))
+
+(ert-deftest journelly-denote-test-fetch-title-keeps-the-user-agent-setting ()
+  "Each kind of `url-user-agent' value still works for sites other than X."
+  (dolist (case `((nil) ("" . "") (,(lambda () "from-function") . "from-function")
+                  (default . ,(let ((url-user-agent 'default))
+                                (require 'url-http)
+                                (string-remove-prefix
+                                 "User-Agent: "
+                                 (string-trim (url-http-user-agent-string)))))))
+    (let ((url-user-agent (car case)))
+      (should (equal (journelly-denote-test--fetch-via-proxy "http://example.org/a" "T")
+                     (list '("T") (cdr case)))))))
 
 (ert-deftest journelly-denote-test-format-html-charset-og-entities-and-validation ()
   "Decode GB18030 meta charset, og:title fallback, entities, brackets; reject 404/non-HTML."

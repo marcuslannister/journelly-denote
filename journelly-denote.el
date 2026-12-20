@@ -663,9 +663,27 @@ preserving balanced parentheses and brackets inside the URL."
   (let ((escaped-url (replace-regexp-in-string "[][]" "\\\\\\&" url)))
     (format "[[%s][%s]]" escaped-url title)))
 
-(defconst journelly-denote--x-url-regexp
-  "\\`https?://\\(?:\\(?:www\\|mobile\\)\\.\\)?\\(?:x\\|twitter\\)\\.com\\(?:[/:?#]\\|\\'\\)"
-  "Regexp matching URLs on X, which sends post titles only to link-preview bots.")
+(defvar url-http-target-url)
+(declare-function url-http-user-agent-string "url-http")
+
+(defun journelly-denote--x-url-p (url)
+  "Return non-nil if the host of URL, a string or a parsed URL, is X."
+  (member (downcase (or (url-host (if (stringp url) (url-generic-parse-url url) url))
+                        ""))
+          '("x.com" "www.x.com" "mobile.x.com"
+            "twitter.com" "www.twitter.com" "mobile.twitter.com")))
+
+(defun journelly-denote--user-agent-function (default)
+  "Return a `url-user-agent' function that uses DEFAULT for all hosts except X.
+X sends post titles only to link-preview bots.  url.el calls the function for
+each request, so a redirect to or from X gets the correct user agent."
+  (lambda ()
+    (if (journelly-denote--x-url-p url-http-target-url)
+        "Twitterbot/1.0"
+      (let* ((url-user-agent default)
+             (header (url-http-user-agent-string)))
+        (unless (string-empty-p header)
+          (string-remove-prefix "User-Agent: " header))))))
 
 (defun journelly-denote--fetch-web-link-title (url)
   "Fetch HTML title for URL via `url-retrieve-synchronously'.
@@ -673,9 +691,7 @@ Return a cons (TITLE . FAILURE-REASON) where TITLE is a non-empty string on
 success, or nil with a human-readable FAILURE-REASON string on failure."
   (save-match-data
     (let* ((url-show-status nil)
-           (x-url (let ((case-fold-search t))
-                    (string-match-p journelly-denote--x-url-regexp url)))
-           (url-user-agent (if x-url "Twitterbot/1.0" url-user-agent))
+           (url-user-agent (journelly-denote--user-agent-function url-user-agent))
            (err-msg nil)
            (buf (condition-case err
                     (url-retrieve-synchronously
@@ -709,7 +725,10 @@ success, or nil with a human-readable FAILURE-REASON string on failure."
                                      headers body-bytes))
                            (coding (journelly-denote--charset-to-coding charset))
                            (html (decode-coding-string body-bytes coding))
-                           (title (journelly-denote--extract-html-title html)))
+                           (title (journelly-denote--extract-html-title html))
+                           (x-url (journelly-denote--x-url-p
+                                   ;; The address after redirects.
+                                   (or (bound-and-true-p url-http-target-url) url))))
                       (cond
                        ((null title) (cons nil "no HTML title found"))
                        ((and x-url (string= title "X"))

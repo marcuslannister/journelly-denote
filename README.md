@@ -20,12 +20,12 @@ Incrementally sync entries from a [Journelly](https://journelly.com) (`Journelly
 
 ## Installation
 
-### From a release tarball (`v0.4.0`)
+### From a release tarball (`v0.4.1`)
 
-Download `journelly-denote-0.4.0.tar` from the GitHub Releases page and install it in Emacs:
+Download `journelly-denote-0.4.1.tar` from the GitHub Releases page and install it in Emacs:
 
 ```elisp
-M-x package-install-file RET /path/to/journelly-denote-0.4.0.tar RET
+M-x package-install-file RET /path/to/journelly-denote-0.4.1.tar RET
 ```
 
 ### With `package-vc-install` (Emacs 29+)
@@ -34,7 +34,7 @@ M-x package-install-file RET /path/to/journelly-denote-0.4.0.tar RET
 (package-vc-install
  '(journelly-denote
    :url "https://github.com/marcuslannister/journelly-denote.git"
-   :rev "v0.4.0"))
+   :rev "v0.4.1"))
 ```
 
 ### From a local checkout

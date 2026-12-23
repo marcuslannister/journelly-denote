@@ -2533,8 +2533,9 @@ an existing Org link, for two titles of one URL, and for a local edit."
       (delete-directory tmp t))))
 
 ;; A plain-text `Location:' URL is rendered again on each sync.
-(ert-deftest journelly-denote-test-set-web-link-title-location-line ()
-  "A title on a generated `Location:' URL gives a Sync Conflict, not a silent loss."
+(defun journelly-denote-test--location-title-survives (add-title)
+  "Check that a title ADD-TITLE puts on a `Location:' URL is not lost by sync.
+ADD-TITLE takes the URL and the journal buffer is current."
   (let* ((tmp (make-temp-file "journelly-location-title-" t))
          (src-file (expand-file-name "Journelly.org" tmp))
          (journal-dir (expand-file-name "journal/" tmp))
@@ -2557,17 +2558,14 @@ an existing Org link, for two titles of one URL, and for a local edit."
           (cl-letf (((symbol-function 'current-time)
                      (lambda () (journelly-denote-test--time 2026 12 7)))
                     ((symbol-function 'journelly-denote--fetch-web-link-title)
-                     (lambda (_) (cons nil "offline")))
+                     (lambda (_) (cons "New" nil)))
                     ((symbol-function 'display-buffer) #'ignore))
-            (journelly-denote-sync)
+            (let ((journelly-denote-convert-links nil))
+              (journelly-denote-sync))
             (setq buf (find-file-noselect
                        (car (directory-files journal-dir t "__journal\\.org\\'"))))
             (with-current-buffer buf
-              (goto-char (point-min))
-              (search-forward (concat "Location: " url))
-              (backward-char)
-              (journelly-denote-set-web-link-title "New")
-              (save-buffer)
+              (funcall add-title url)
               (funcall source "Body updated")
               (should (= (journelly-denote-report-conflict-count (journelly-denote-sync)) 1))
               (should (string-search (format "Location: [[%s][New]]" url)
@@ -2577,6 +2575,23 @@ an existing Org link, for two titles of one URL, and for a local edit."
         (kill-buffer buf))
       (when-let* ((b (get-buffer "*Journelly -> Denote Journal Sync*"))) (kill-buffer b))
       (delete-directory tmp t))))
+
+(ert-deftest journelly-denote-test-set-web-link-title-location-line ()
+  "A title set on a `Location:' URL gives a Sync Conflict, not a silent loss."
+  (journelly-denote-test--location-title-survives
+   (lambda (url)
+     (goto-char (point-min))
+     (search-forward (concat "Location: " url))
+     (backward-char)
+     (journelly-denote-set-web-link-title "New")
+     (save-buffer))))
+
+(ert-deftest journelly-denote-test-convert-existing-links-location-line ()
+  "A title added to a `Location:' URL gives a Sync Conflict, not a silent loss."
+  (journelly-denote-test--location-title-survives
+   (lambda (_url)
+     (journelly-denote-convert-existing-links nil)
+     (revert-buffer t t))))
 
 (provide 'journelly-denote-test)
 ;;; journelly-denote-test.el ends here

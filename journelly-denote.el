@@ -2215,9 +2215,14 @@ before conversion and changed, recompute and update `:JOURNELLY_SYNCED_HASH:'."
              (new-parts (plist-put (plist-put (copy-sequence parts)
                                               :heading new-heading)
                                    :body new-body)))
-        (journelly-denote--refresh-synced-hash
-         block (journelly-denote--reassemble-block-parts
-                new-parts (plist-get parts :drawer-lines))))
+        (let ((new-block (journelly-denote--reassemble-block-parts
+                          new-parts (plist-get parts :drawer-lines))))
+          ;; Sync renders the generated `Location:' line again, without titles.
+          ;; Keep the old hash, so that it reports a Sync Conflict.
+          (if (and (string-match "\\`Location: .*" body)
+                   (not (string-prefix-p (match-string 0 body) new-body)))
+              new-block
+            (journelly-denote--refresh-synced-hash block new-block))))
     block))
 
 (defun journelly-denote--format-backfill-report (res)
@@ -2266,7 +2271,9 @@ Scans existing Denote Journal Org files under `denote-journal-directory' and
 rewrites bare `http://' and `https://' Web Links only inside entries whose
 `:PROPERTIES:' drawer contains `:JOURNELLY_ID:'.  When a Synced Entry matched
 its stored `:JOURNELLY_SYNCED_HASH:' before conversion, refreshes that hash so
-later updates do not trigger false Sync Conflicts.  With prefix argument
+later updates do not trigger false Sync Conflicts.  Keep the old hash when a
+link on the generated `Location:' line changed, so that sync does not silently
+remove its title.  With prefix argument
 DRY-RUN, preview changes without writing files."
   (interactive "P")
   (let* ((dir (journelly-denote--journal-directory))

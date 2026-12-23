@@ -64,6 +64,7 @@
 (require 'mm-util)
 (require 'mm-url)
 (require 'ol)
+(require 'org-element)
 (require 'url)
 (require 'denote)
 (require 'denote-journal)
@@ -2342,10 +2343,38 @@ DRY-RUN, preview changes without writing files."
                  entries-updated files-updated (length files) (length warnings)))
       res)))
 
+(defun journelly-denote--source-buffer-p ()
+  "Return non-nil if this buffer visits `journelly-denote-source-file'.
+Indirect buffers, symlinks, and other names of the same file count."
+  (when-let* ((file (buffer-file-name (or (buffer-base-buffer) (current-buffer)))))
+    (or (file-equal-p file journelly-denote-source-file)
+        (equal (file-truename file)
+               (file-truename journelly-denote-source-file)))))
+
+(defun journelly-denote--org-protected-p (pos)
+  "Return non-nil if Org syntax forbids a new or changed link at POS.
+Protected are properties, literal and code text, link descriptions, and links
+that are not `http(s)'.  Always nil outside Org mode."
+  (and (derived-mode-p 'org-mode)
+       (save-excursion
+         (goto-char pos)
+         (cl-some
+          (lambda (element)
+            (pcase (org-element-type element)
+              ((or 'node-property 'property-drawer 'src-block 'example-block
+                   'fixed-width 'export-block 'inline-src-block 'verbatim 'code)
+               t)
+              ('link
+               (let ((description (org-element-property :contents-begin element)))
+                 (or (not (member (org-element-property :type element)
+                                  '("http" "https")))
+                     (and description (<= description pos)))))))
+          (org-element-lineage (org-element-context) nil t)))))
+
 (defun journelly-denote--web-link-at-point ()
   "Return (BEG END URL TITLE) for the `http(s)' link at point, or nil.
 TITLE is nil for a bare Web Link and for `[[url]]'.  A URL in a code/example
-block, a verbatim span, or a property line does not count."
+block, a verbatim span, a property, or another link does not count."
   (let* ((case-fold-search t)
          (bol (line-beginning-position))
          (line (buffer-substring-no-properties bol (line-end-position)))
@@ -2354,7 +2383,7 @@ block, a verbatim span, or a property line does not count."
          (regexp (concat "\\(?4:\\[\\[\\)\\|" journelly-denote--web-link-scan-regexp))
          (pos 0)
          (found nil))
-    (unless (or (string-match-p "\\`[ \t]*:[A-Za-z0-9_-]+:\\(?:[ \t]\\|\\'\\)" line)
+    (unless (or (string-match-p "\\`[ \t]*:[^ \t\n]+:\\(?:[ \t]\\|\\'\\)" line)
                 (cl-reduce (lambda (state text)
                              (journelly-denote--next-org-block-state text state))
                            (split-string (buffer-substring-no-properties
@@ -2386,17 +2415,40 @@ block, a verbatim span, or a property line does not count."
           (when (and url (<= start col end) (string-match-p "\\`https?://" url))
             (setq found (list (+ bol start) (+ bol end) url title)))
           (setq pos end))))
-    found))
+    ;; The line scan cannot see syntax that starts on an earlier line.
+    (unless (and found (journelly-denote--org-protected-p (car found)))
+      found)))
+
+(defun journelly-denote--sync-keeps-title-p (block url title)
+  "Return non-nil if a later sync of Synced Entry BLOCK gives URL TITLE again.
+Sync reuses saved titles only when it converts links, and it keeps one title
+for each URL, so BLOCK must hold no other title for URL."
+  (let ((open (string-remove-suffix
+               "]]" (journelly-denote--format-org-web-link url "")))
+        (link (journelly-denote--format-org-web-link url title)))
+    (and journelly-denote-convert-links
+         (equal (gethash url (journelly-denote--extract-block-web-link-titles block))
+                title)
+         (let ((case-fold-search nil))
+           (= (length (split-string block (regexp-quote open)))
+              (length (split-string block (regexp-quote link))))))))
 
 ;;;###autoload
 (defun journelly-denote-set-web-link-title (&optional title)
   "Set or replace the title of the Web Link at point.
 Works on a bare `http://' or `https://' Web Link and on an `[[url][title]]' or
 `[[url]]' link to such a URL.  Prompt for TITLE when it is nil, so that a Lisp
-caller can supply one.  In a Synced Entry with no local edits, also refresh
-`:JOURNELLY_SYNCED_HASH:', so that a later sync keeps the title and reports no
-Sync Conflict."
+caller can supply one.  Refuse to edit `journelly-denote-source-file'.
+
+In a Synced Entry with no local edits, refresh `:JOURNELLY_SYNCED_HASH:' only
+if a later sync gives the same title again: the link at point is a bare Web
+Link, the entry has no other title for that URL, and
+`journelly-denote-convert-links' is non-nil.  Otherwise keep the old hash, so
+that a later change in `Journelly.org' gives a Sync Conflict and keeps the
+title."
   (interactive "*")
+  (when (journelly-denote--source-buffer-p)
+    (user-error "Will not edit the Journelly source file"))
   (pcase-let* ((`(,beg ,end ,url ,old-title)
                 (or (save-restriction
                       (widen)
@@ -2415,7 +2467,10 @@ Sync Conflict."
                       (plist-get (journelly-denote--scan-org-journal-blocks
                                   (buffer-substring-no-properties
                                    (point-min) (point-max)))
-                                 :blocks))))
+                                 :blocks)))
+              ;; Sync keeps an existing `[[url]...]' from `Journelly.org' as it
+              ;; is, so only a title on a bare link is sure to survive.
+              (bare (not (eq (char-after beg) ?\[))))
           (goto-char beg)
           (delete-region beg end)
           (insert (journelly-denote--format-org-web-link url new-title))
@@ -2423,11 +2478,13 @@ Sync Conflict."
             (let* ((entry-beg (1+ (plist-get entry :start)))
                    (entry-end (+ 1 (plist-get entry :end) (- (point) end)))
                    (edited (buffer-substring-no-properties entry-beg entry-end)))
-              (replace-region-contents
-               entry-beg entry-end
-               (lambda ()
-                 (journelly-denote--refresh-synced-hash
-                  (plist-get entry :text) edited))))))))))
+              (when (and bare (journelly-denote--sync-keeps-title-p
+                               edited url new-title))
+                (replace-region-contents
+                 entry-beg entry-end
+                 (lambda ()
+                   (journelly-denote--refresh-synced-hash
+                    (plist-get entry :text) edited)))))))))))
 
 (provide 'journelly-denote)
 ;;; journelly-denote.el ends here

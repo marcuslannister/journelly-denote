@@ -2261,9 +2261,11 @@ Deleted Journelly Entries and removed attachments stay intact on disk."
                          "http://example.net/land/page?poc_token=SECRET#frag"))
                    '(nil . "no HTML title found; redirected to example.net/land/page")))))
 
-(defun journelly-denote-test--set-title (marked title)
-  "Set TITLE on the link at the `|' in MARKED; return the new buffer text."
+(defun journelly-denote-test--set-title (marked title &optional mode)
+  "Set TITLE on the link at the `|' in MARKED; return the new buffer text.
+MODE is the major mode of the buffer."
   (with-temp-buffer
+    (when mode (funcall mode))
     (insert marked)
     (goto-char (point-min))
     (search-forward "|")
@@ -2272,7 +2274,7 @@ Deleted Journelly Entries and removed attachments stay intact on disk."
     (buffer-string)))
 
 (ert-deftest journelly-denote-test-set-web-link-title-forms ()
-  "Set the title of bare and bracket Web Links in an ordinary Org buffer."
+  "Set the title of bare and bracket Web Links, in Org mode and outside it."
   (pcase-dolist
       (`(,marked ,expected)
        '(("See |https://example.com/a. Next" "See [[https://example.com/a][New]]. Next")
@@ -2293,10 +2295,14 @@ Deleted Journelly Entries and removed attachments stay intact on disk."
           "[[https://example.com/1][x]][[https://example.com/2][New]]")
          ("#+begin_src text\nx\n#+end_src\n|https://example.com/a"
           "#+begin_src text\nx\n#+end_src\n[[https://example.com/a][New]]")
+         ("- |https://example.com/a" "- [[https://example.com/a][New]]")
+         ("<|https://example.com/a>" "<[[https://example.com/a][New]]>")
          ;; No synced hash: never add one.
          ("* 09:00 |https://example.com/a\n:PROPERTIES:\n:JOURNELLY_ID: x\n:END:\n"
           "* 09:00 [[https://example.com/a][New]]\n:PROPERTIES:\n:JOURNELLY_ID: x\n:END:\n")))
-    (should (equal (journelly-denote-test--set-title marked "New") expected)))
+    (dolist (mode '(fundamental-mode org-mode))
+      (should (equal (journelly-denote-test--set-title marked "New" mode)
+                     expected))))
   (should (equal (journelly-denote-test--set-title "|https://example.com/a" " A [1]\n&amp; B ")
                  "[[https://example.com/a][A {1} & B]]"))
   ;; An interactive call pre-fills the old title.
@@ -2312,6 +2318,18 @@ Deleted Journelly Entries and removed attachments stay intact on disk."
       (should (equal asked '("Title for https://example.com/a: " "Old")))
       (should (equal (buffer-string) "[[https://example.com/a][Typed]]")))))
 
+(defun journelly-denote-test--should-refuse (marked title mode)
+  "Check that TITLE at the `|' in MARKED, in MODE, fails and changes nothing."
+  (with-temp-buffer
+    (funcall mode)
+    (insert marked)
+    (goto-char (point-min))
+    (search-forward "|")
+    (delete-char -1)
+    (let ((before (buffer-string)))
+      (should-error (journelly-denote-set-web-link-title title) :type 'user-error)
+      (should (equal (buffer-string) before)))))
+
 (ert-deftest journelly-denote-test-set-web-link-title-errors ()
   "Refuse other text at point and an empty title, and leave the buffer unchanged."
   (pcase-dolist
@@ -2322,32 +2340,115 @@ Deleted Journelly Entries and removed attachments stay intact on disk."
          ("=|https://example.com/a=" "New")
          ("~[[https://example.com/a][|x]]~" "New")
          (":SOURCE_URL: |https://example.com/a" "New")
+         (":URL+: |https://example.com/a" "New")
          ("#+begin_src text\n|https://example.com/a\n#+end_src" "New")
          ("#+begin_example\n[[https://example.com/a][|x]]\n#+end_example" "New")
          ("[[|https://example.com/a][a title\nover two lines]]" "New")
          ("[[file:a.txt][[see] |https://example.com/a]]" "New")
          ("|https://example.com/a" " \n\t ")
          ("[[https://example.com/a][|Old]]" "")))
-    (with-temp-buffer
-      (insert marked)
-      (goto-char (point-min))
-      (search-forward "|")
-      (delete-char -1)
-      (let ((before (buffer-string)))
-        (should-error (journelly-denote-set-web-link-title title) :type 'user-error)
-        (should (equal (buffer-string) before))))))
+    (dolist (mode '(fundamental-mode org-mode))
+      (journelly-denote-test--should-refuse marked title mode)))
+  ;; Syntax that starts on an earlier line, or that only Org knows.
+  (dolist (marked '("=start\n|https://example.org/a end="
+                    "~start\n|https://example.org/a end~"
+                    "[[file:a][See\n|https://example.org/a here]]"
+                    "[[https://example.org/x][See\n|https://example.org/a here]]"
+                    "* h\n:PROPERTIES:\n:URL+: |https://example.org/a\n:END:\n"
+                    ": |https://example.org/a"
+                    "#+begin_export html\n|https://example.org/a\n#+end_export"
+                    "src_sh{curl |https://example.org/a}"))
+    (journelly-denote-test--should-refuse marked "New" 'org-mode)))
+
+(ert-deftest journelly-denote-test-set-web-link-title-refuses-source-file ()
+  "Never edit the Journelly source file, under any name or in any buffer."
+  (let* ((tmp (make-temp-file "journelly-source-" t))
+         (src-file (expand-file-name "Journelly.org" tmp))
+         (alias (expand-file-name "alias.org" tmp))
+         (text "https://example.com/a\n")
+         (journelly-denote-source-file src-file))
+    (unwind-protect
+        (progn
+          (with-temp-file src-file (insert text))
+          (make-symbolic-link src-file alias)
+          ;; The third pass has no file on disk to compare.
+          (dolist (file (list src-file alias 'deleted))
+            (let* ((buf (find-file-noselect (if (eq file 'deleted) src-file file)))
+                   (indirect (make-indirect-buffer buf " *journelly-indirect*")))
+              (when (eq file 'deleted) (delete-file src-file))
+              (unwind-protect
+                  (dolist (b (list buf indirect))
+                    (with-current-buffer b
+                      (goto-char (point-min))
+                      (should-error (journelly-denote-set-web-link-title "New")
+                                    :type 'user-error)
+                      (cl-letf (((symbol-function 'read-string)
+                                 (lambda (&rest _) (error "Prompted"))))
+                        (should-error (call-interactively
+                                       #'journelly-denote-set-web-link-title)
+                                      :type 'user-error))
+                      (should (equal (buffer-string) text))))
+                (kill-buffer indirect)
+                (kill-buffer buf)))))
+      (delete-directory tmp t))))
+
+(defun journelly-denote-test--title-refreshes-hash-p (marked)
+  "Set a title at the `|' in a clean Synced Entry that has body MARKED.
+Return non-nil if the command refreshed the synced hash."
+  (with-temp-buffer
+    (let* ((bar (string-search "|" marked))
+           (body (concat (substring marked 0 bar) (substring marked (1+ bar))))
+           (base (concat "* 09:00\n:PROPERTIES:\n:JOURNELLY_ID: x\n:END:\n" body))
+           (old (journelly-denote--compute-synced-hash base)))
+      (insert (journelly-denote--set-block-hashes base "src" old))
+      (goto-char (- (point-max) (- (length body) bar)))
+      (journelly-denote-set-web-link-title "New")
+      (should (string-search "][New]]" (buffer-string)))
+      (let ((stored (journelly-denote--block-property
+                     (buffer-string) "JOURNELLY_SYNCED_HASH")))
+        (unless (equal stored old)
+          (should (equal stored (journelly-denote--compute-synced-hash
+                                 (buffer-string))))
+          t)))))
+
+(ert-deftest journelly-denote-test-set-web-link-title-hash-rule ()
+  "Refresh the synced hash only if a later sync gives the same title again."
+  (pcase-dolist
+      (`(,marked ,refreshes)
+       '(("|https://example.com/a" t)
+         ("https://example.com/a |https://example.com/a" t)
+         ("|https://example.com/a [[https://example.com/a][New]]" t)
+         ("|https://example.com/a [[https://example.com/a/b][Other]]" t)
+         ("[[https://example.com/a][|Old]]" nil)
+         ("|[[https://example.com/a]]" nil)
+         ("[[https://example.com/a][Other]] |https://example.com/a" nil)
+         ("|https://example.com/a [[https://example.com/a][Other]]" nil)
+         ("|https://example.com/a [[https://example.com/a][new]]" nil)
+         ("|https://example.com/a [[https://example.com/a][[x] New]]" nil)))
+    (should (eq (journelly-denote-test--title-refreshes-hash-p marked) refreshes)))
+  ;; Sync does not reuse saved titles when it does not convert links.
+  (let ((journelly-denote-convert-links nil))
+    (should-not (journelly-denote-test--title-refreshes-hash-p
+                 "|https://example.com/a"))))
 
 (ert-deftest journelly-denote-test-set-web-link-title-synced-entry ()
-  "Keep a clean Synced Entry clean, so sync keeps the title; never hide local edits."
+  "After a later change in Journelly.org, no hand-set title is lost.
+Sync keeps the title of a clean bare Web Link.  It reports a Sync Conflict for
+an existing Org link, for two titles of one URL, and for a local edit."
   (let* ((tmp (make-temp-file "journelly-set-title-" t))
          (src-file (expand-file-name "Journelly.org" tmp))
          (journal-dir (expand-file-name "journal/" tmp))
-         (url "https://example.com/a")
+         (a "https://example.com/a")
+         (b "https://example.com/b")
+         (c "https://example.com/c")
+         (d "https://example.com/d")
          (source (lambda (suffix)
                    (with-temp-file src-file
-                     (insert (format "* [2026-12-06 Sun 10:00] @ -\nDirty %s%s\n" url suffix)
-                             (format "* [2026-12-06 Sun 09:00] @ -\nRead\n\n%s%s\n"
-                                     url suffix)))))
+                     (insert (format "* [2026-12-06 Sun 10:00] @ -\nDirty %s%s\n" d suffix)
+                             (format "* [2026-12-06 Sun 09:00] @ -\nWait %s%s\n" b suffix)
+                             (format "* [2026-12-06 Sun 08:00] @ -\nRead\n\n%s%s\n" a suffix)
+                             (format "* [2026-12-06 Sun 07:00] @ -\nCite [[%s][Other]] and %s%s\n"
+                                     c c suffix)))))
          (buf nil))
     (unwind-protect
         (let ((journelly-denote-source-file src-file)
@@ -2363,7 +2464,10 @@ Deleted Journelly Entries and removed attachments stay intact on disk."
           (cl-letf (((symbol-function 'current-time)
                      (lambda () (journelly-denote-test--time 2026 12 7)))
                     ((symbol-function 'journelly-denote--fetch-web-link-title)
-                     (lambda (_) (cons "Just a moment..." nil)))
+                     (lambda (url)
+                       (if (equal url b)
+                           (cons "Just a moment..." nil)
+                         (cons nil "offline"))))
                     ((symbol-function 'display-buffer) (lambda (&rest _) nil)))
             (journelly-denote-sync)
             (setq buf (find-file-noselect
@@ -2378,37 +2482,46 @@ Deleted Journelly Entries and removed attachments stay intact on disk."
                                                  (point-min) (point-max)))
                                                :blocks))))
                          (prop (time key)
-                           (journelly-denote--block-property (block-at time) key)))
-                ;; Local edit at 10:00: the title changes, the synced hash does not.
-                (goto-char (point-min))
-                (search-forward "Dirty")
+                           (journelly-denote--block-property (block-at time) key))
+                         ;; Go to the last TEXT in the entry at TIME.
+                         (visit (time text)
+                           (goto-char (point-min))
+                           (search-forward (block-at time))
+                           (search-backward text))
+                         (set-title-keeps-hash (time text)
+                           (let ((old (prop time "JOURNELLY_SYNCED_HASH")))
+                             (visit time text)
+                             (journelly-denote-set-web-link-title "Real")
+                             (should (equal (prop time "JOURNELLY_SYNCED_HASH") old)))))
+                (visit "10:00" "Dirty")
+                (forward-word)
                 (insert " (mine)")
-                (let ((old (prop "10:00" "JOURNELLY_SYNCED_HASH")))
-                  (search-forward "Just a")
-                  (journelly-denote-set-web-link-title "Real")
-                  (should (equal (prop "10:00" "JOURNELLY_SYNCED_HASH") old)))
-                ;; Clean entry at 09:00, edited while narrowed to the link line.
-                (let ((old-synced (prop "09:00" "JOURNELLY_SYNCED_HASH"))
-                      (old-source (prop "09:00" "JOURNELLY_SOURCE_HASH")))
-                  (goto-char (point-min))
-                  (search-forward "Read")
-                  (search-forward "Just a")
+                (set-title-keeps-hash "10:00" d)
+                (set-title-keeps-hash "09:00" "moment")
+                (set-title-keeps-hash "07:00" c)
+                ;; Clean bare link, edited while narrowed to its line.
+                (let ((old-synced (prop "08:00" "JOURNELLY_SYNCED_HASH"))
+                      (old-source (prop "08:00" "JOURNELLY_SOURCE_HASH")))
+                  (visit "08:00" a)
                   (narrow-to-region (line-beginning-position) (line-end-position))
                   (journelly-denote-set-web-link-title "Real")
-                  (should (equal (buffer-string) (format "[[%s][Real]]" url)))
+                  (should (equal (buffer-string) (format "[[%s][Real]]" a)))
                   (widen)
-                  (should-not (equal (prop "09:00" "JOURNELLY_SYNCED_HASH") old-synced))
-                  (should (equal (prop "09:00" "JOURNELLY_SYNCED_HASH")
-                                 (journelly-denote--compute-synced-hash (block-at "09:00"))))
-                  (should (equal (prop "09:00" "JOURNELLY_SOURCE_HASH") old-source)))
+                  (should-not (equal (prop "08:00" "JOURNELLY_SYNCED_HASH") old-synced))
+                  (should (equal (prop "08:00" "JOURNELLY_SYNCED_HASH")
+                                 (journelly-denote--compute-synced-hash (block-at "08:00"))))
+                  (should (equal (prop "08:00" "JOURNELLY_SOURCE_HASH") old-source)))
                 (save-buffer)
                 (funcall source " updated")
                 (let ((rep (journelly-denote-sync)))
                   (should (= (journelly-denote-report-updated-count rep) 1))
-                  (should (= (journelly-denote-report-conflict-count rep) 1)))
-                (should (string-search (format "[[%s][Real]] updated" url)
-                                       (block-at "09:00")))
-                (should (string-search "Dirty (mine)" (block-at "10:00")))))))
+                  (should (= (journelly-denote-report-conflict-count rep) 3)))
+                (should (string-search (format "[[%s][Real]] updated" a)
+                                       (block-at "08:00")))
+                (dolist (kept (list (list "07:00" c) (list "09:00" b) (list "10:00" d)))
+                  (should (string-search (format "[[%s][Real]]" (cadr kept))
+                                         (block-at (car kept))))
+                  (should-not (string-search "updated" (block-at (car kept)))))))))
       (when (buffer-live-p buf)
         (with-current-buffer buf (set-buffer-modified-p nil))
         (kill-buffer buf))

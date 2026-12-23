@@ -72,7 +72,7 @@ See [CHANGELOG.md](CHANGELOG.md).
 - `M-x journelly-denote-sync-all`: Scan all entries in `Journelly.org` to import backdated entries and update edited entries older than the lookback window (pass `C-u` for full-scan preview).
 - `M-x journelly-denote-preview-existing-links`: Preview converting bare Web Links in already-synced `:JOURNELLY_ID:` entries without writing files.
 - `M-x journelly-denote-convert-existing-links`: Backfill bare Web Links in already-synced `:JOURNELLY_ID:` entries across existing Denote Journal files, refreshing `:JOURNELLY_SYNCED_HASH:` on clean entries while keeping locally edited entries protected.
-- `M-x journelly-denote-set-web-link-title`: Set or replace the title of the Web Link at point (a bare `http(s)://` URL or an `[[url][title]]` link), for example to fix a `Just a moment...` title. In a Synced Entry without local edits, it refreshes `:JOURNELLY_SYNCED_HASH:`, so a later sync keeps the title. A Lisp caller can pass the title as the argument.
+- `M-x journelly-denote-set-web-link-title`: Set or replace the title of the Web Link at point (a bare `http(s)://` URL or an `[[url][title]]` link), for example to fix a `Just a moment...` title. A Lisp caller can pass the title as the argument. The command never edits `journelly-denote-source-file`. In a Synced Entry without local edits, a title on a bare URL also refreshes `:JOURNELLY_SYNCED_HASH:`, so a later sync keeps it. If you change an existing Org link (`[[url]]` or `[[url][title]]`), if the entry has another title for the same URL, or if `journelly-denote-convert-links` is `nil`, the hash stays: a later change in `Journelly.org` then gives a Sync Conflict and keeps your title.
 
 ## Testing
 

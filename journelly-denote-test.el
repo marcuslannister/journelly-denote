@@ -699,6 +699,7 @@ Return (RESULT . AGENTS), where AGENTS has the user agent of each request."
                 (should (string-search fail-url
                                        (car (journelly-denote-report-warnings prev))))
                 (with-current-buffer "*Journelly -> Denote Journal Preview*"
+                  (should (buffer-local-value 'goto-address-mode (current-buffer)))
                   (should (string-search (format "[[%s][Good Page]]" ok-url) (buffer-string)))
                   (should (string-search "Warnings:" (buffer-string)))))
 
@@ -849,6 +850,9 @@ Return (RESULT . AGENTS), where AGENTS has the user agent of each request."
                 (should (= (plist-get dry :entries-updated) 1))
                 (should (= (length (plist-get dry :warnings)) 1))
                 (should (member "*Journelly -> Denote Journal Convert Links*" shown))
+                (should (buffer-local-value
+                         'goto-address-mode
+                         (get-buffer "*Journelly -> Denote Journal Convert Links*")))
                 (should (equal (sort (copy-sequence fetched) #'string<)
                                (list body-url fail-url ok-url)))
                 (let ((disk (with-temp-buffer
@@ -2242,6 +2246,173 @@ Deleted Journelly Entries and removed attachments stay intact on disk."
                            (string-search "* 10:00 Day six midday" d6)))
                 (should (< (string-search "* 10:00 Day six midday" d6)
                            (string-search "* Tasks  " d6)))))))
+      (delete-directory tmp t))))
+
+(ert-deftest journelly-denote-test-fetch-title-reports-redirect-target ()
+  "An empty title names the redirect target, without its query or fragment."
+  (let ((url-user-agent "default-agent"))
+    ;; No redirect, including URLs that url.el rewrites before the request.
+    (dolist (url '("http://example.org/a" "http://example.org" "http://EXAMPLE.org:80/a"
+                   "http://example.org/中文?q=文#节"))
+      (should (equal (car (journelly-denote-test--fetch-via-proxy url ""))
+                     '(nil . "no HTML title found"))))
+    (should (equal (car (journelly-denote-test--fetch-via-proxy
+                         "http://example.org/a" ""
+                         "http://example.net/land/page?poc_token=SECRET#frag"))
+                   '(nil . "no HTML title found; redirected to example.net/land/page")))))
+
+(defun journelly-denote-test--set-title (marked title)
+  "Set TITLE on the link at the `|' in MARKED; return the new buffer text."
+  (with-temp-buffer
+    (insert marked)
+    (goto-char (point-min))
+    (search-forward "|")
+    (delete-char -1)
+    (journelly-denote-set-web-link-title title)
+    (buffer-string)))
+
+(ert-deftest journelly-denote-test-set-web-link-title-forms ()
+  "Set the title of bare and bracket Web Links in an ordinary Org buffer."
+  (pcase-dolist
+      (`(,marked ,expected)
+       '(("See |https://example.com/a. Next" "See [[https://example.com/a][New]]. Next")
+         ("See https://example.com/a|. Next" "See [[https://example.com/a][New]]. Next")
+         ("看 https://exam|ple.com/a，好" "看 [[https://example.com/a][New]]，好")
+         ("(|https://example.com/a_(b))" "([[https://example.com/a_(b)][New]])")
+         ("|https://example.com/1 https://example.com/2"
+          "[[https://example.com/1][New]] https://example.com/2")
+         ("https://example.com/1 |https://example.com/2"
+          "https://example.com/1 [[https://example.com/2][New]]")
+         ("* 09:00 [[https://example.com/a][Just a |moment...]] :t:"
+          "* 09:00 [[https://example.com/a][New]] :t:")
+         ("|[[http://example.com/a]] tail" "[[http://example.com/a][New]] tail")
+         ("[[https://example.com/a][[PDF] |Old]]" "[[https://example.com/a][New]]")
+         ("[[https://example.com/q\\[1\\]][|Old]]" "[[https://example.com/q\\[1\\]][New]]")
+         ("=code= |https://example.com/a" "=code= [[https://example.com/a][New]]")
+         ("[[https://example.com/1][x]]|[[https://example.com/2][y]]"
+          "[[https://example.com/1][x]][[https://example.com/2][New]]")
+         ("#+begin_src text\nx\n#+end_src\n|https://example.com/a"
+          "#+begin_src text\nx\n#+end_src\n[[https://example.com/a][New]]")
+         ;; No synced hash: never add one.
+         ("* 09:00 |https://example.com/a\n:PROPERTIES:\n:JOURNELLY_ID: x\n:END:\n"
+          "* 09:00 [[https://example.com/a][New]]\n:PROPERTIES:\n:JOURNELLY_ID: x\n:END:\n")))
+    (should (equal (journelly-denote-test--set-title marked "New") expected)))
+  (should (equal (journelly-denote-test--set-title "|https://example.com/a" " A [1]\n&amp; B ")
+                 "[[https://example.com/a][A {1} & B]]"))
+  ;; An interactive call pre-fills the old title.
+  (let (asked)
+    (with-temp-buffer
+      (insert "[[https://example.com/a][Old]]")
+      (goto-char (point-min))
+      (cl-letf (((symbol-function 'read-string)
+                 (lambda (prompt &optional initial &rest _)
+                   (setq asked (list prompt initial))
+                   "Typed")))
+        (call-interactively #'journelly-denote-set-web-link-title))
+      (should (equal asked '("Title for https://example.com/a: " "Old")))
+      (should (equal (buffer-string) "[[https://example.com/a][Typed]]")))))
+
+(ert-deftest journelly-denote-test-set-web-link-title-errors ()
+  "Refuse other text at point and an empty title, and leave the buffer unchanged."
+  (pcase-dolist
+      (`(,marked ,title)
+       '(("plain |words" "New")
+         ("https://example.com/a then |words" "New")
+         ("[[file:attachments/a.jpg][|photo]]" "New")
+         ("=|https://example.com/a=" "New")
+         ("~[[https://example.com/a][|x]]~" "New")
+         (":SOURCE_URL: |https://example.com/a" "New")
+         ("#+begin_src text\n|https://example.com/a\n#+end_src" "New")
+         ("#+begin_example\n[[https://example.com/a][|x]]\n#+end_example" "New")
+         ("[[|https://example.com/a][a title\nover two lines]]" "New")
+         ("[[file:a.txt][[see] |https://example.com/a]]" "New")
+         ("|https://example.com/a" " \n\t ")
+         ("[[https://example.com/a][|Old]]" "")))
+    (with-temp-buffer
+      (insert marked)
+      (goto-char (point-min))
+      (search-forward "|")
+      (delete-char -1)
+      (let ((before (buffer-string)))
+        (should-error (journelly-denote-set-web-link-title title) :type 'user-error)
+        (should (equal (buffer-string) before))))))
+
+(ert-deftest journelly-denote-test-set-web-link-title-synced-entry ()
+  "Keep a clean Synced Entry clean, so sync keeps the title; never hide local edits."
+  (let* ((tmp (make-temp-file "journelly-set-title-" t))
+         (src-file (expand-file-name "Journelly.org" tmp))
+         (journal-dir (expand-file-name "journal/" tmp))
+         (url "https://example.com/a")
+         (source (lambda (suffix)
+                   (with-temp-file src-file
+                     (insert (format "* [2026-12-06 Sun 10:00] @ -\nDirty %s%s\n" url suffix)
+                             (format "* [2026-12-06 Sun 09:00] @ -\nRead\n\n%s%s\n"
+                                     url suffix)))))
+         (buf nil))
+    (unwind-protect
+        (let ((journelly-denote-source-file src-file)
+              (journelly-denote-image-max-width nil)
+              (journelly-denote-convert-links t)
+              (denote-directory journal-dir)
+              (denote-journal-directory journal-dir)
+              (denote-journal-keyword "journal")
+              (denote-journal-title-format "")
+              (denote-file-type 'org))
+          (make-directory journal-dir t)
+          (funcall source "")
+          (cl-letf (((symbol-function 'current-time)
+                     (lambda () (journelly-denote-test--time 2026 12 7)))
+                    ((symbol-function 'journelly-denote--fetch-web-link-title)
+                     (lambda (_) (cons "Just a moment..." nil)))
+                    ((symbol-function 'display-buffer) (lambda (&rest _) nil)))
+            (journelly-denote-sync)
+            (setq buf (find-file-noselect
+                       (car (directory-files journal-dir t "__journal\\.org\\'"))))
+            (with-current-buffer buf
+              (cl-flet* ((block-at (time)
+                           (cl-find-if
+                            (lambda (text) (string-prefix-p (concat "* " time) text))
+                            (mapcar (lambda (blk) (plist-get blk :text))
+                                    (plist-get (journelly-denote--scan-org-journal-blocks
+                                                (buffer-substring-no-properties
+                                                 (point-min) (point-max)))
+                                               :blocks))))
+                         (prop (time key)
+                           (journelly-denote--block-property (block-at time) key)))
+                ;; Local edit at 10:00: the title changes, the synced hash does not.
+                (goto-char (point-min))
+                (search-forward "Dirty")
+                (insert " (mine)")
+                (let ((old (prop "10:00" "JOURNELLY_SYNCED_HASH")))
+                  (search-forward "Just a")
+                  (journelly-denote-set-web-link-title "Real")
+                  (should (equal (prop "10:00" "JOURNELLY_SYNCED_HASH") old)))
+                ;; Clean entry at 09:00, edited while narrowed to the link line.
+                (let ((old-synced (prop "09:00" "JOURNELLY_SYNCED_HASH"))
+                      (old-source (prop "09:00" "JOURNELLY_SOURCE_HASH")))
+                  (goto-char (point-min))
+                  (search-forward "Read")
+                  (search-forward "Just a")
+                  (narrow-to-region (line-beginning-position) (line-end-position))
+                  (journelly-denote-set-web-link-title "Real")
+                  (should (equal (buffer-string) (format "[[%s][Real]]" url)))
+                  (widen)
+                  (should-not (equal (prop "09:00" "JOURNELLY_SYNCED_HASH") old-synced))
+                  (should (equal (prop "09:00" "JOURNELLY_SYNCED_HASH")
+                                 (journelly-denote--compute-synced-hash (block-at "09:00"))))
+                  (should (equal (prop "09:00" "JOURNELLY_SOURCE_HASH") old-source)))
+                (save-buffer)
+                (funcall source " updated")
+                (let ((rep (journelly-denote-sync)))
+                  (should (= (journelly-denote-report-updated-count rep) 1))
+                  (should (= (journelly-denote-report-conflict-count rep) 1)))
+                (should (string-search (format "[[%s][Real]] updated" url)
+                                       (block-at "09:00")))
+                (should (string-search "Dirty (mine)" (block-at "10:00")))))))
+      (when (buffer-live-p buf)
+        (with-current-buffer buf (set-buffer-modified-p nil))
+        (kill-buffer buf))
+      (when-let* ((b (get-buffer "*Journelly -> Denote Journal Sync*"))) (kill-buffer b))
       (delete-directory tmp t))))
 
 (provide 'journelly-denote-test)

@@ -47,7 +47,8 @@ M-x package-install-file RET /path/to/journelly-denote-0.3.2.tar RET
              journelly-denote-preview
              journelly-denote-preview-all
              journelly-denote-preview-existing-links
-             journelly-denote-convert-existing-links)
+             journelly-denote-convert-existing-links
+             journelly-denote-set-web-link-title)
   :custom
   (journelly-denote-source-file
    "~/Library/Mobile Documents/iCloud~com~xenodium~Journelly/Documents/Journelly.org")
@@ -71,6 +72,7 @@ See [CHANGELOG.md](CHANGELOG.md).
 - `M-x journelly-denote-sync-all`: Scan all entries in `Journelly.org` to import backdated entries and update edited entries older than the lookback window (pass `C-u` for full-scan preview).
 - `M-x journelly-denote-preview-existing-links`: Preview converting bare Web Links in already-synced `:JOURNELLY_ID:` entries without writing files.
 - `M-x journelly-denote-convert-existing-links`: Backfill bare Web Links in already-synced `:JOURNELLY_ID:` entries across existing Denote Journal files, refreshing `:JOURNELLY_SYNCED_HASH:` on clean entries while keeping locally edited entries protected.
+- `M-x journelly-denote-set-web-link-title`: Set or replace the title of the Web Link at point (a bare `http(s)://` URL or an `[[url][title]]` link), for example to fix a `Just a moment...` title. In a Synced Entry without local edits, it refreshes `:JOURNELLY_SYNCED_HASH:`, so a later sync keeps the title. A Lisp caller can pass the title as the argument.
 
 ## Testing
 

@@ -54,6 +54,8 @@
 ;;   converting Web Links in already-synced `:JOURNELLY_ID:' entries)
 ;; - `journelly-denote-convert-existing-links' (backfill Web Links
 ;;   in already-synced `:JOURNELLY_ID:' entries; `C-u' runs preview)
+;; - `journelly-denote-set-web-link-title' (set or fix the title of the
+;;   Web Link at point)
 
 ;;; Code:
 
@@ -61,6 +63,7 @@
 (require 'subr-x)
 (require 'mm-util)
 (require 'mm-url)
+(require 'ol)
 (require 'url)
 (require 'denote)
 (require 'denote-journal)
@@ -726,11 +729,23 @@ success, or nil with a human-readable FAILURE-REASON string on failure."
                            (coding (journelly-denote--charset-to-coding charset))
                            (html (decode-coding-string body-bytes coding))
                            (title (journelly-denote--extract-html-title html))
-                           (x-url (journelly-denote--x-url-p
-                                   ;; The address after redirects.
-                                   (or (bound-and-true-p url-http-target-url) url))))
+                           ;; The parsed address after redirects.
+                           (final (bound-and-true-p url-http-target-url))
+                           (x-url (journelly-denote--x-url-p (or final url))))
                       (cond
-                       ((null title) (cons nil "no HTML title found"))
+                       ((null title)
+                        (cons nil (concat
+                                   "no HTML title found"
+                                   ;; url.el encodes URL before the request, so
+                                   ;; encode it here too.  Omit the query and
+                                   ;; fragment: they can hold temporary tokens.
+                                   (when (and final (url-host final)
+                                              (not (equal (url-recreate-url final)
+                                                          (url-recreate-url
+                                                           (url-generic-parse-url
+                                                            (url-encode-url url))))))
+                                     (format "; redirected to %s%s" (url-host final)
+                                             (or (car (url-path-and-query final)) ""))))))
                        ((and x-url (string= title "X"))
                         (cons nil "X returned no post title"))
                        ;; X puts the whole post in the title.
@@ -1170,6 +1185,21 @@ Places them right after `:JOURNELLY_ID:' in the leading `:PROPERTIES:' drawer."
                              synced-hash)
                    line))
                lines)))))
+
+(defun journelly-denote--refresh-synced-hash (old-block new-block)
+  "Return NEW-BLOCK, an edit of OLD-BLOCK, with its synced hash refreshed.
+Refresh `:JOURNELLY_SYNCED_HASH:' only when OLD-BLOCK is a Synced Entry with no
+local edits and the text changed.  Otherwise return NEW-BLOCK as is, so that
+local edits stay protected."
+  (let ((stored (journelly-denote--block-property
+                 old-block journelly-denote--prop-synced-hash)))
+    (if (and stored
+             (journelly-denote--block-property old-block journelly-denote--prop-id)
+             (string= stored (journelly-denote--compute-synced-hash old-block))
+             (not (string= old-block new-block)))
+        (journelly-denote--update-block-synced-hash
+         new-block (journelly-denote--compute-synced-hash new-block))
+      new-block)))
 
 (defun journelly-denote--format-entry-base (entry available-assets)
   "Format ENTRY as a level-1 Org entry string without fingerprint properties.
@@ -2091,7 +2121,8 @@ at the first already-synced `:JOURNELLY_ID:' strictly older than that cutoff."
         (insert (journelly-denote-format-report report))
         (insert "\n")
         (goto-char (point-min)))
-      (special-mode))
+      (special-mode)
+      (goto-address-mode))
     (display-buffer buf)))
 
 ;;;###autoload
@@ -2174,12 +2205,7 @@ spans untouched.  When BLOCK matched its stored `:JOURNELLY_SYNCED_HASH:'
 before conversion and changed, recompute and update `:JOURNELLY_SYNCED_HASH:'."
   (if-let* ((parts (journelly-denote--block-drawer-parts block))
             (_ (journelly-denote--block-property block journelly-denote--prop-id)))
-      (let* ((stored-synced (journelly-denote--block-property
-                             block journelly-denote--prop-synced-hash))
-             (was-clean (and stored-synced
-                             (string= stored-synced
-                                      (journelly-denote--compute-synced-hash block))))
-             (new-heading (journelly-denote--rewrite-web-links-in-line
+      (let* ((new-heading (journelly-denote--rewrite-web-links-in-line
                            (plist-get parts :heading)))
              (body (plist-get parts :body))
              (new-body (if (string-empty-p body)
@@ -2187,13 +2213,10 @@ before conversion and changed, recompute and update `:JOURNELLY_SYNCED_HASH:'."
                          (journelly-denote--rewrite-web-links body)))
              (new-parts (plist-put (plist-put (copy-sequence parts)
                                               :heading new-heading)
-                                   :body new-body))
-             (converted (journelly-denote--reassemble-block-parts
-                         new-parts (plist-get parts :drawer-lines))))
-        (if (and was-clean (not (string= converted block)))
-            (journelly-denote--update-block-synced-hash
-             converted (journelly-denote--compute-synced-hash converted))
-          converted))
+                                   :body new-body)))
+        (journelly-denote--refresh-synced-hash
+         block (journelly-denote--reassemble-block-parts
+                new-parts (plist-get parts :drawer-lines))))
     block))
 
 (defun journelly-denote--format-backfill-report (res)
@@ -2311,12 +2334,100 @@ DRY-RUN, preview changes without writing files."
               (insert (journelly-denote--format-backfill-report res))
               (insert "\n")
               (goto-char (point-min)))
-            (special-mode))
+            (special-mode)
+            (goto-address-mode))
           (display-buffer buf)))
       (unless dry-run
         (message "Journelly convert existing links: %d entries across %d/%d files (%d warnings)"
                  entries-updated files-updated (length files) (length warnings)))
       res)))
+
+(defun journelly-denote--web-link-at-point ()
+  "Return (BEG END URL TITLE) for the `http(s)' link at point, or nil.
+TITLE is nil for a bare Web Link and for `[[url]]'.  A URL in a code/example
+block, a verbatim span, or a property line does not count."
+  (let* ((case-fold-search t)
+         (bol (line-beginning-position))
+         (line (buffer-substring-no-properties bol (line-end-position)))
+         (col (- (point) bol))
+         ;; Stop at every `[[': the scan regexp misses a link with `]' in its title.
+         (regexp (concat "\\(?4:\\[\\[\\)\\|" journelly-denote--web-link-scan-regexp))
+         (pos 0)
+         (found nil))
+    (unless (or (string-match-p "\\`[ \t]*:[A-Za-z0-9_-]+:\\(?:[ \t]\\|\\'\\)" line)
+                (cl-reduce (lambda (state text)
+                             (journelly-denote--next-org-block-state text state))
+                           (split-string (buffer-substring-no-properties
+                                          (point-min) (line-end-position))
+                                         "\n")
+                           :initial-value nil))
+      ;; No early exit: a link that starts at point beats one that ends there.
+      (while (string-match regexp line pos)
+        (let ((start (match-beginning 0))
+              (end (match-end 0))
+              (delim (match-string 2 line))
+              (raw-url (match-string 3 line))
+              (url nil)
+              (title nil))
+          (cond
+           (delim
+            (setq end (or (journelly-denote--match-org-verbatim-end line start)
+                          end)))
+           (raw-url
+            ;; After `[[', the link does not close on this line.
+            (unless (string-suffix-p "[[" (substring line 0 start))
+              (setq url (car (journelly-denote--split-url-trailing raw-url))
+                    end (+ start (length url)))))
+           ((eq (string-match org-link-bracket-re line start) start)
+            (setq end (match-end 0)
+                  title (match-string 2 line)
+                  url (replace-regexp-in-string
+                       "\\\\\\([][]\\)" "\\1" (match-string 1 line)))))
+          (when (and url (<= start col end) (string-match-p "\\`https?://" url))
+            (setq found (list (+ bol start) (+ bol end) url title)))
+          (setq pos end))))
+    found))
+
+;;;###autoload
+(defun journelly-denote-set-web-link-title (&optional title)
+  "Set or replace the title of the Web Link at point.
+Works on a bare `http://' or `https://' Web Link and on an `[[url][title]]' or
+`[[url]]' link to such a URL.  Prompt for TITLE when it is nil, so that a Lisp
+caller can supply one.  In a Synced Entry with no local edits, also refresh
+`:JOURNELLY_SYNCED_HASH:', so that a later sync keeps the title and reports no
+Sync Conflict."
+  (interactive "*")
+  (pcase-let* ((`(,beg ,end ,url ,old-title)
+                (or (save-restriction
+                      (widen)
+                      (journelly-denote--web-link-at-point))
+                    (user-error "No http(s) Web Link at point")))
+               (new-title
+                (or (journelly-denote--sanitize-web-link-title
+                     (or title (read-string (format "Title for %s: " url) old-title)))
+                    (user-error "Web Link title is empty"))))
+    (save-excursion
+      (save-restriction
+        (widen)
+        (let ((entry (cl-find-if
+                      (lambda (blk)
+                        (<= (plist-get blk :start) (1- beg) (plist-get blk :end)))
+                      (plist-get (journelly-denote--scan-org-journal-blocks
+                                  (buffer-substring-no-properties
+                                   (point-min) (point-max)))
+                                 :blocks))))
+          (goto-char beg)
+          (delete-region beg end)
+          (insert (journelly-denote--format-org-web-link url new-title))
+          (when entry
+            (let* ((entry-beg (1+ (plist-get entry :start)))
+                   (entry-end (+ 1 (plist-get entry :end) (- (point) end)))
+                   (edited (buffer-substring-no-properties entry-beg entry-end)))
+              (replace-region-contents
+               entry-beg entry-end
+               (lambda ()
+                 (journelly-denote--refresh-synced-hash
+                  (plist-get entry :text) edited))))))))))
 
 (provide 'journelly-denote)
 ;;; journelly-denote.el ends here

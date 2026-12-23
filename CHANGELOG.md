@@ -6,6 +6,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/), and this pro
 
 ## [Unreleased]
 
+## [0.4.3] - 2026-12-23
+
+### Changed
+- **Web Links** to Reddit posts and WeChat articles (`mp.weixin.qq.com`) now get their real title: Reddit gets a link-preview bot request, and WeChat gets a request with the user agent of the WeChat app. A Reddit page that still returns only `Reddit` stays bare with a warning.
+
 ## [0.4.2] - 2026-12-23
 
 ### Changed

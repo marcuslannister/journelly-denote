@@ -670,24 +670,31 @@ preserving balanced parentheses and brackets inside the URL."
 (defvar url-http-target-url)
 (declare-function url-http-user-agent-string "url-http")
 
-(defun journelly-denote--x-url-p (url)
-  "Return non-nil if the host of URL, a string or a parsed URL, is X."
-  (member (downcase (or (url-host (if (stringp url) (url-generic-parse-url url) url))
-                        ""))
-          '("x.com" "www.x.com" "mobile.x.com"
-            "twitter.com" "www.twitter.com" "mobile.twitter.com")))
+(defun journelly-denote--url-site (url)
+  "Return `x', `reddit', `wechat', or nil for URL, a string or a parsed URL."
+  (pcase (downcase (or (url-host (if (stringp url) (url-generic-parse-url url) url))
+                       ""))
+    ((or "x.com" "www.x.com" "mobile.x.com"
+         "twitter.com" "www.twitter.com" "mobile.twitter.com")
+     'x)
+    ((or "reddit.com" "www.reddit.com" "old.reddit.com") 'reddit)
+    ("mp.weixin.qq.com" 'wechat)))
 
 (defun journelly-denote--user-agent-function (default)
-  "Return a `url-user-agent' function that uses DEFAULT for all hosts except X.
-X sends post titles only to link-preview bots.  url.el calls the function for
-each request, so a redirect to or from X gets the correct user agent."
+  "Return a `url-user-agent' function that uses DEFAULT for most hosts.
+X and Reddit send post titles to link-preview bots.  WeChat sends an article,
+not a captcha page, to its own app.  url.el calls the function for each
+request, so a redirect to or from these sites gets the correct user agent."
   (lambda ()
-    (if (journelly-denote--x-url-p url-http-target-url)
-        "Twitterbot/1.0"
-      (let* ((url-user-agent default)
-             (header (url-http-user-agent-string)))
-        (unless (string-empty-p header)
-          (string-remove-prefix "User-Agent: " header))))))
+    (pcase (journelly-denote--url-site url-http-target-url)
+      ((or 'x 'reddit) "Twitterbot/1.0")
+      ('wechat (concat "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
+                       "AppleWebKit/605.1.15 (KHTML, like Gecko) "
+                       "Mobile/15E148 MicroMessenger/8.0.40"))
+      (_ (let* ((url-user-agent default)
+                (header (url-http-user-agent-string)))
+           (unless (string-empty-p header)
+             (string-remove-prefix "User-Agent: " header)))))))
 
 (defun journelly-denote--fetch-web-link-title (url)
   "Fetch HTML title for URL via `url-retrieve-synchronously'.
@@ -732,7 +739,7 @@ success, or nil with a human-readable FAILURE-REASON string on failure."
                            (title (journelly-denote--extract-html-title html))
                            ;; The parsed address after redirects.
                            (final (bound-and-true-p url-http-target-url))
-                           (x-url (journelly-denote--x-url-p (or final url))))
+                           (site (journelly-denote--url-site (or final url))))
                       (cond
                        ((null title)
                         (cons nil (concat
@@ -747,10 +754,12 @@ success, or nil with a human-readable FAILURE-REASON string on failure."
                                                             (url-encode-url url))))))
                                      (format "; redirected to %s%s" (url-host final)
                                              (or (car (url-path-and-query final)) ""))))))
-                       ((and x-url (string= title "X"))
+                       ((and (eq site 'x) (string= title "X"))
                         (cons nil "X returned no post title"))
+                       ((and (eq site 'reddit) (string= title "Reddit"))
+                        (cons nil "Reddit returned no post title"))
                        ;; X puts the whole post in the title.
-                       ((and x-url (> (length title) 80))
+                       ((and (eq site 'x) (> (length title) 80))
                         (cons (concat (substring title 0 79) "…") nil))
                        (t (cons title nil)))))))))
           (kill-buffer buf))))))

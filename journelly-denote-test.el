@@ -591,6 +591,24 @@ Return (RESULT . AGENTS), where AGENTS has the user agent of each request."
                     "http://x.com/a" "X" "http://example.org/a")
                    '(("X") "Twitterbot/1.0" "default-agent")))))
 
+(ert-deftest journelly-denote-test-fetch-title-reddit-and-wechat ()
+  "Reddit and WeChat articles get their own user agent; bare \"Reddit\" is no title."
+  (let ((url-user-agent "default-agent")
+        (bot "Twitterbot/1.0"))
+    (dolist (url '("http://reddit.com/r/a" "http://www.Reddit.com/r/a"
+                   "http://old.reddit.com/r/a"))
+      (should (equal (journelly-denote-test--fetch-via-proxy url "A post : r/a")
+                     (list '("A post : r/a") bot)))
+      (should (equal (journelly-denote-test--fetch-via-proxy url "Reddit")
+                     (list '(nil . "Reddit returned no post title") bot))))
+    (let ((result (journelly-denote-test--fetch-via-proxy
+                   "http://mp.weixin.qq.com/s/a" "Article")))
+      (should (equal (car result) '("Article")))
+      (should (string-search "MicroMessenger/" (cadr result))))
+    (dolist (url '("http://notreddit.com/a" "http://weixin.qq.com/a"))
+      (should (equal (journelly-denote-test--fetch-via-proxy url "Reddit")
+                     '(("Reddit") "default-agent"))))))
+
 (ert-deftest journelly-denote-test-fetch-title-keeps-the-user-agent-setting ()
   "Each kind of `url-user-agent' value still works for sites other than X."
   (dolist (case `((nil) ("" . "") (,(lambda () "from-function") . "from-function")

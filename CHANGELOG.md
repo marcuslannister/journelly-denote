@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/), and this pro
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-23
+
 ### Added
 - Interactive command `M-x journelly-denote-set-web-link-title` to set or replace the title of a bare **Web Link** or existing `[[url][title]]` Org link at point, with `http` or `https` in any letter case (with optional programmatic `title` argument), refusing `journelly-denote-source-file` and protected Org contexts and refreshing `:JOURNELLY_SYNCED_HASH:` on clean **Synced Entries** when converting a bare **Web Link** outside the plain-text `Location:` line with no conflicting title (examples in code blocks and verbatim spans do not count) so later syncs do not raise false **Sync Conflicts**.
 - Clickable URLs via `goto-address-mode` in the sync, preview, and convert-existing-links report buffers.

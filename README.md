@@ -20,12 +20,12 @@ Incrementally sync entries from a [Journelly](https://journelly.com) (`Journelly
 
 ## Installation
 
-### From a release tarball (`v0.3.2`)
+### From a release tarball (`v0.4.0`)
 
-Download `journelly-denote-0.3.2.tar` from the GitHub Releases page and install it in Emacs:
+Download `journelly-denote-0.4.0.tar` from the GitHub Releases page and install it in Emacs:
 
 ```elisp
-M-x package-install-file RET /path/to/journelly-denote-0.3.2.tar RET
+M-x package-install-file RET /path/to/journelly-denote-0.4.0.tar RET
 ```
 
 ### With `package-vc-install` (Emacs 29+)
@@ -34,7 +34,7 @@ M-x package-install-file RET /path/to/journelly-denote-0.3.2.tar RET
 (package-vc-install
  '(journelly-denote
    :url "https://github.com/marcuslannister/journelly-denote.git"
-   :rev "v0.3.2"))
+   :rev "v0.4.0"))
 ```
 
 ### From a local checkout
@@ -71,8 +71,8 @@ See [CHANGELOG.md](CHANGELOG.md).
 - `M-x journelly-denote-sync`: Incrementally import new entries and update unmodified Synced Entries within `journelly-denote-update-lookback-days` (default 7 days), stopping at the first already-synced `:JOURNELLY_ID:` strictly older than the lookback cutoff (or the first synced ID when `journelly-denote-update-existing` is `nil`; pass `C-u` for preview).
 - `M-x journelly-denote-sync-all`: Scan all entries in `Journelly.org` to import backdated entries and update edited entries older than the lookback window (pass `C-u` for full-scan preview).
 - `M-x journelly-denote-preview-existing-links`: Preview converting bare Web Links in already-synced `:JOURNELLY_ID:` entries without writing files.
-- `M-x journelly-denote-convert-existing-links`: Backfill bare Web Links in already-synced `:JOURNELLY_ID:` entries across existing Denote Journal files, refreshing `:JOURNELLY_SYNCED_HASH:` on clean entries while keeping locally edited entries protected.
-- `M-x journelly-denote-set-web-link-title`: Set or replace the title of the Web Link at point (a bare `http(s)://` URL or an `[[url][title]]` link), for example to fix a `Just a moment...` title. A Lisp caller can pass the title as the argument. The command never edits `journelly-denote-source-file`. In a Synced Entry without local edits, a title on a bare URL also refreshes `:JOURNELLY_SYNCED_HASH:`, so a later sync keeps it. If you change an existing Org link (`[[url]]` or `[[url][title]]`), if the entry has another title for the same URL, or if `journelly-denote-convert-links` is `nil`, the hash stays: a later change in `Journelly.org` then gives a Sync Conflict and keeps your title.
+- `M-x journelly-denote-convert-existing-links`: Backfill bare Web Links in already-synced `:JOURNELLY_ID:` entries across existing Denote Journal files, refreshing `:JOURNELLY_SYNCED_HASH:` on clean entries while keeping locally edited entries protected. If it adds a title on a plain-text `Location:` line, the hash stays, so a later source change gives a Sync Conflict and keeps the title.
+- `M-x journelly-denote-set-web-link-title`: Set or replace the title of the Web Link at point (a bare `http(s)://` URL or an `[[url][title]]` link), for example to fix a `Just a moment...` title. A Lisp caller can pass the title as the argument. The command never edits `journelly-denote-source-file`. In a Synced Entry without local edits, a title on a bare URL also refreshes `:JOURNELLY_SYNCED_HASH:`, so a later sync keeps it. If you change an existing Org link (`[[url]]` or `[[url][title]]`), if the link is on a plain-text `Location:` line, if the entry has another title for the same URL, or if `journelly-denote-convert-links` is `nil`, the hash stays: a later change in `Journelly.org` then gives a Sync Conflict and keeps your title.
 
 ## Testing
 

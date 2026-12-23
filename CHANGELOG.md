@@ -6,6 +6,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/), and this pro
 
 ## [Unreleased]
 
+## [0.4.2] - 2026-12-23
+
+### Changed
+- `M-x journelly-denote-set-web-link-title` accepts a pasted `[[url][title]]` link and takes only its title.
+
 ## [0.4.1] - 2026-12-23
 
 ### Fixed

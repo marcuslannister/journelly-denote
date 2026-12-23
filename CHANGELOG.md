@@ -6,6 +6,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/), and this pro
 
 ## [Unreleased]
 
+### Fixed
+- A **Synced Entry** with both an explicit `[[url][label]]` link and a bare **Web Link** to the same URL now keeps the fetched title of the bare **Web Link** on update, and a hashless legacy entry no longer raises a false **Sync Conflict** when that title equals the label.
+
 ## [0.4.0] - 2026-12-23
 
 ### Added

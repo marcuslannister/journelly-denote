@@ -2435,19 +2435,48 @@ block, a verbatim span, a property, or another link does not count."
          (zerop (forward-line -1))
          (looking-at-p "[ \t]*:END:"))))
 
+(defun journelly-denote--eligible-block-text (block)
+  "Return the lines of Org entry BLOCK where a Web Link counts.
+Drops the `:PROPERTIES:' drawer, code/example blocks, and verbatim spans."
+  (let ((parts (journelly-denote--block-drawer-parts block))
+        (lines nil))
+    (journelly-denote--map-lines-outside-blocks
+     (if parts
+         (concat (plist-get parts :heading) "\n" (plist-get parts :body))
+       block)
+     (lambda (line)
+       (let ((pos 0)
+             (kept 0)
+             (chunks nil))
+         (while (string-match journelly-denote--web-link-scan-regexp line pos)
+           (let ((start (match-beginning 0))
+                 (end (match-end 0)))
+             (when (match-beginning 2)
+               (setq end (or (journelly-denote--match-org-verbatim-end line start)
+                             end))
+               (push (substring line kept start) chunks)
+               (setq kept end))
+             (setq pos end)))
+         (push (substring line kept) chunks)
+         (push (string-join (nreverse chunks) " ") lines))
+       line))
+    (string-join (nreverse lines) "\n")))
+
 (defun journelly-denote--sync-keeps-title-p (block url title)
   "Return non-nil if a later sync of Synced Entry BLOCK gives URL TITLE again.
 Sync reuses saved titles only when it converts links, and it keeps one title
-for each URL, so BLOCK must hold no other title for URL."
-  (let ((open (string-remove-suffix
+for each URL, so BLOCK must hold no other title for URL.  Links in protected
+text do not count."
+  (let ((text (journelly-denote--eligible-block-text block))
+        (open (string-remove-suffix
                "]]" (journelly-denote--format-org-web-link url "")))
         (link (journelly-denote--format-org-web-link url title)))
     (and journelly-denote-convert-links
          (equal (gethash url (journelly-denote--extract-block-web-link-titles block))
                 title)
          (let ((case-fold-search nil))
-           (= (length (split-string block (regexp-quote open)))
-              (length (split-string block (regexp-quote link))))))))
+           (= (length (split-string text (regexp-quote open)))
+              (length (split-string text (regexp-quote link))))))))
 
 ;;;###autoload
 (defun journelly-denote-set-web-link-title (&optional title)

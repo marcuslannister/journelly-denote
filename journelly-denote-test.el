@@ -2593,5 +2593,26 @@ ADD-TITLE takes the URL and the journal buffer is current."
      (journelly-denote-convert-existing-links nil)
      (revert-buffer t t))))
 
+;; Literal examples are not competing titles.
+(ert-deftest journelly-denote-test-sync-keeps-title-ignores-protected-text ()
+  "Count competing Web Link titles only outside blocks and verbatim spans."
+  (let* ((journelly-denote-convert-links t)
+         (url "https://example.org/a")
+         (other (format "[[%s][Other]]" url))
+         (check (lambda (body)
+                  (journelly-denote--sync-keeps-title-p
+                   (format "* 09:00\n:PROPERTIES:\n:JOURNELLY_ID: x\n:END:\n[[%s][New]]\n%s\n"
+                           url body)
+                   url "New"))))
+    (dolist (body (list (format "#+begin_src text\n%s\n#+end_src" other)
+                        (format "#+begin_example\n%s\n#+end_example" other)
+                        (format "Type =%s= here" other)
+                        (format "Type ~%s~ here" other)))
+      (should (funcall check body)))
+    (dolist (body (list other
+                        (format "=code= %s" other)
+                        (format "[[%s][[PDF] Other]]" url)))
+      (should-not (funcall check body)))))
+
 (provide 'journelly-denote-test)
 ;;; journelly-denote-test.el ends here

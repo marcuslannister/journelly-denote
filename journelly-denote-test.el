@@ -2309,6 +2309,14 @@ MODE is the major mode of the buffer."
                      expected))))
   (should (equal (journelly-denote-test--set-title "|https://example.com/a" " A [1]\n&amp; B ")
                  "[[https://example.com/a][A {1} & B]]"))
+  ;; A pasted Org link gives only its description.
+  (dolist (pasted '("[[https://example.org/other][Pasted [PDF] title]]"
+                    " [[https://example.com/a][Pasted [PDF] title]]\n"))
+    (should (equal (journelly-denote-test--set-title "|https://example.com/a" pasted)
+                   "[[https://example.com/a][Pasted {PDF} title]]")))
+  ;; Text around a link is a title, not a pasted link.
+  (should (equal (journelly-denote-test--set-title "|https://example.com/a" "See [[x][y]]")
+                 "[[https://example.com/a][See {{x}{y}}]]"))
   ;; An interactive call pre-fills the old title.
   (let (asked)
     (with-temp-buffer

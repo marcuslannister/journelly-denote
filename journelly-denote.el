@@ -2524,7 +2524,8 @@ text do not count."
   "Set or replace the title of the Web Link at point.
 Works on a bare `http://' or `https://' Web Link and on an `[[url][title]]' or
 `[[url]]' link to such a URL.  Prompt for TITLE when it is nil, so that a Lisp
-caller can supply one.  Refuse to edit `journelly-denote-source-file'.
+caller can supply one.  A TITLE that is a whole `[[url][title]]' link gives
+only its title.  Refuse to edit `journelly-denote-source-file'.
 
 In a Synced Entry with no local edits, refresh `:JOURNELLY_SYNCED_HASH:' only
 if a later sync gives the same title again: the link at point is a bare Web
@@ -2540,9 +2541,17 @@ gives a Sync Conflict and keeps the title."
                       (widen)
                       (journelly-denote--web-link-at-point))
                     (user-error "No http(s) Web Link at point")))
+               (input (string-trim
+                       (or title
+                           (read-string (format "Title for %s: " url) old-title))))
                (new-title
                 (or (journelly-denote--sanitize-web-link-title
-                     (or title (read-string (format "Title for %s: " url) old-title)))
+                     ;; A browser's "copy as Org link" gives the whole link.
+                     (if (and (eq (string-match org-link-bracket-re input) 0)
+                              (= (match-end 0) (length input))
+                              (match-string 2 input))
+                         (match-string 2 input)
+                       input))
                     (user-error "Web Link title is empty"))))
     (save-excursion
       (save-restriction

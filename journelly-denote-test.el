@@ -2532,5 +2532,51 @@ an existing Org link, for two titles of one URL, and for a local edit."
       (when-let* ((b (get-buffer "*Journelly -> Denote Journal Sync*"))) (kill-buffer b))
       (delete-directory tmp t))))
 
+;; A plain-text `Location:' URL is rendered again on each sync.
+(ert-deftest journelly-denote-test-set-web-link-title-location-line ()
+  "A title on a generated `Location:' URL gives a Sync Conflict, not a silent loss."
+  (let* ((tmp (make-temp-file "journelly-location-title-" t))
+         (src-file (expand-file-name "Journelly.org" tmp))
+         (journal-dir (expand-file-name "journal/" tmp))
+         (url "https://example.org/a")
+         (source (lambda (body)
+                   (with-temp-file src-file
+                     (insert (format "* [2026-12-06 Sun 09:00] @ %s\n%s\n" url body)))))
+         (buf nil))
+    (unwind-protect
+        (let ((journelly-denote-source-file src-file)
+              (journelly-denote-metadata-style 'plain-text)
+              (journelly-denote-convert-links t)
+              (denote-directory journal-dir)
+              (denote-journal-directory journal-dir)
+              (denote-journal-keyword "journal")
+              (denote-journal-title-format "")
+              (denote-file-type 'org))
+          (make-directory journal-dir t)
+          (funcall source "Body")
+          (cl-letf (((symbol-function 'current-time)
+                     (lambda () (journelly-denote-test--time 2026 12 7)))
+                    ((symbol-function 'journelly-denote--fetch-web-link-title)
+                     (lambda (_) (cons nil "offline")))
+                    ((symbol-function 'display-buffer) #'ignore))
+            (journelly-denote-sync)
+            (setq buf (find-file-noselect
+                       (car (directory-files journal-dir t "__journal\\.org\\'"))))
+            (with-current-buffer buf
+              (goto-char (point-min))
+              (search-forward (concat "Location: " url))
+              (backward-char)
+              (journelly-denote-set-web-link-title "New")
+              (save-buffer)
+              (funcall source "Body updated")
+              (should (= (journelly-denote-report-conflict-count (journelly-denote-sync)) 1))
+              (should (string-search (format "Location: [[%s][New]]" url)
+                                     (buffer-string))))))
+      (when (buffer-live-p buf)
+        (with-current-buffer buf (set-buffer-modified-p nil))
+        (kill-buffer buf))
+      (when-let* ((b (get-buffer "*Journelly -> Denote Journal Sync*"))) (kill-buffer b))
+      (delete-directory tmp t))))
+
 (provide 'journelly-denote-test)
 ;;; journelly-denote-test.el ends here

@@ -2419,6 +2419,15 @@ block, a verbatim span, a property, or another link does not count."
     (unless (and found (journelly-denote--org-protected-p (car found)))
       found)))
 
+(defun journelly-denote--location-line-p (pos)
+  "Return non-nil if POS is on a generated plain-text `Location:' line."
+  (save-excursion
+    (goto-char pos)
+    (forward-line 0)
+    (and (looking-at-p "Location: ")
+         (zerop (forward-line -1))
+         (looking-at-p "[ \t]*:END:"))))
+
 (defun journelly-denote--sync-keeps-title-p (block url title)
   "Return non-nil if a later sync of Synced Entry BLOCK gives URL TITLE again.
 Sync reuses saved titles only when it converts links, and it keeps one title
@@ -2442,10 +2451,10 @@ caller can supply one.  Refuse to edit `journelly-denote-source-file'.
 
 In a Synced Entry with no local edits, refresh `:JOURNELLY_SYNCED_HASH:' only
 if a later sync gives the same title again: the link at point is a bare Web
-Link, the entry has no other title for that URL, and
-`journelly-denote-convert-links' is non-nil.  Otherwise keep the old hash, so
-that a later change in `Journelly.org' gives a Sync Conflict and keeps the
-title."
+Link outside the generated `Location:' line, the entry has no other title for
+that URL, and `journelly-denote-convert-links' is non-nil.
+Otherwise keep the old hash, so that a later change in `Journelly.org'
+gives a Sync Conflict and keeps the title."
   (interactive "*")
   (when (journelly-denote--source-buffer-p)
     (user-error "Will not edit the Journelly source file"))
@@ -2469,8 +2478,10 @@ title."
                                    (point-min) (point-max)))
                                  :blocks)))
               ;; Sync keeps an existing `[[url]...]' from `Journelly.org' as it
-              ;; is, so only a title on a bare link is sure to survive.
-              (bare (not (eq (char-after beg) ?\[))))
+              ;; is and renders `Location:' again, so only a title on a bare
+              ;; link elsewhere is sure to survive.
+              (bare (not (or (eq (char-after beg) ?\[)
+                             (journelly-denote--location-line-p beg)))))
           (goto-char beg)
           (delete-region beg end)
           (insert (journelly-denote--format-org-web-link url new-title))

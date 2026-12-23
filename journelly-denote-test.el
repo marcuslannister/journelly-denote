@@ -2296,6 +2296,10 @@ MODE is the major mode of the buffer."
          ("#+begin_src text\nx\n#+end_src\n|https://example.com/a"
           "#+begin_src text\nx\n#+end_src\n[[https://example.com/a][New]]")
          ("- |https://example.com/a" "- [[https://example.com/a][New]]")
+         ("|HTTP://example.com/a" "[[HTTP://example.com/a][New]]")
+         ("|HTTPS://example.com/a" "[[HTTPS://example.com/a][New]]")
+         ("[[HTTP://example.com/a][|Old]]" "[[HTTP://example.com/a][New]]")
+         ("[[HTTPS://example.com/a][|Old]]" "[[HTTPS://example.com/a][New]]")
          ("<|https://example.com/a>" "<[[https://example.com/a][New]]>")
          ;; No synced hash: never add one.
          ("* 09:00 |https://example.com/a\n:PROPERTIES:\n:JOURNELLY_ID: x\n:END:\n"

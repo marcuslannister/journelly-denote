@@ -2366,7 +2366,7 @@ that are not `http(s)'.  Always nil outside Org mode."
                t)
               ('link
                (let ((description (org-element-property :contents-begin element)))
-                 (or (not (member (org-element-property :type element)
+                 (or (not (member (downcase (org-element-property :type element))
                                   '("http" "https")))
                      (and description (<= description pos)))))))
           (org-element-lineage (org-element-context) nil t)))))

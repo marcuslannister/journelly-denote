@@ -13,6 +13,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/), and this pro
 ### Changed
 - Empty-title **Web Link** failure warnings now include the redirected `host/path` (with query strings and fragments stripped) when a redirect occurs, e.g., `no HTML title found; redirected to mp.weixin.qq.com/mp/wappoc_appmsgcaptcha`.
 
+### Fixed
+- `M-x journelly-denote-convert-existing-links` now keeps the old `:JOURNELLY_SYNCED_HASH:` when it adds a title on a plain-text `Location:` line, so a later source change raises a **Sync Conflict** instead of silently removing the title.
+
 ## [0.3.2] - 2026-12-20
 
 ### Fixed

@@ -2614,5 +2614,54 @@ ADD-TITLE takes the URL and the journal buffer is current."
                         (format "[[%s][[PDF] Other]]" url)))
       (should-not (funcall check body)))))
 
+;; One URL as an explicit Org link and as a bare Web Link.
+(ert-deftest journelly-denote-test-explicit-and-bare-link-to-one-url ()
+  "Keep the fetched title of a bare link next to an explicit link to its URL.
+A legacy entry stamps cleanly when the fetched title equals the explicit one."
+  (let* ((tmp (make-temp-file "journelly-mixed-" t))
+         (src-file (expand-file-name "Journelly.org" tmp))
+         (journal-dir (expand-file-name "journal/" tmp))
+         (day-file (expand-file-name "20261206T090000__journal.org" journal-dir))
+         (url "https://example.com/doc")
+         (title "Fetched")
+         (source (lambda (suffix)
+                   (with-temp-file src-file
+                     (insert (format "* [2026-12-06 Sun 10:00] @ -\nRead [[%s][Label]] and %s%s\n"
+                                     url url suffix)
+                             (format "* [2026-12-06 Sun 09:00] @ -\nSee [[%s][Same]] and %s\n"
+                                     url url))))))
+    (unwind-protect
+        (let ((journelly-denote-source-file src-file)
+              (journelly-denote-convert-links t)
+              (denote-directory journal-dir)
+              (denote-journal-directory journal-dir)
+              (denote-journal-keyword "journal")
+              (denote-journal-title-format "")
+              (denote-file-type 'org))
+          (make-directory journal-dir t)
+          (with-temp-file day-file
+            (insert "#+title:\n#+filetags:   :journal:\n\n"
+                    (format "* 09:00 See [[%s][Same]] and [[%s][Same]]\n" url url)
+                    ":PROPERTIES:\n:JOURNELLY_ID: 2026-12-06T09:00\n:END:\n"))
+          (funcall source "")
+          (cl-letf (((symbol-function 'current-time)
+                     (lambda () (journelly-denote-test--time 2026 12 7)))
+                    ((symbol-function 'journelly-denote--fetch-web-link-title)
+                     (lambda (_) (cons title nil)))
+                    ((symbol-function 'display-buffer) #'ignore))
+            (let ((rep (journelly-denote-sync)))
+              (should (= (journelly-denote-report-stamped-count rep) 1))
+              (should (= (journelly-denote-report-conflict-count rep) 0)))
+            (setq title "Fresh")
+            (funcall source " again")
+            (should (= (journelly-denote-report-updated-count (journelly-denote-sync)) 1))
+            (should (string-search
+                     (format "[[%s][Label]] and [[%s][Fetched]] again" url url)
+                     (with-temp-buffer
+                       (insert-file-contents day-file)
+                       (buffer-string))))))
+      (when-let* ((b (get-buffer "*Journelly -> Denote Journal Sync*"))) (kill-buffer b))
+      (delete-directory tmp t))))
+
 (provide 'journelly-denote-test)
 ;;; journelly-denote-test.el ends here

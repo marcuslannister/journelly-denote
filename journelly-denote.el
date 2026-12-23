@@ -841,43 +841,72 @@ success, or nil with a human-readable FAILURE-REASON string on failure."
        line))
     (nreverse urls)))
 
-(defun journelly-denote--extract-block-web-link-titles (block)
-  "Return a hash table of `URL -> TITLE' from existing `[[url][title]]' in BLOCK.
-Ignores `:PROPERTIES:' drawers, verbatim spans, and code/example blocks."
-  (let* ((table (make-hash-table :test #'equal))
-         (parts (journelly-denote--block-drawer-parts block))
-         (text (if parts
-                   (concat (plist-get parts :heading) "\n" (plist-get parts :body))
-                 block)))
+(defun journelly-denote--web-link-occurrences (text)
+  "Return (URL . LINK) for each Web Link in TEXT outside blocks and verbatim.
+LINK is the `[[...]]' text of an Org link, or nil for a bare Web Link."
+  (let ((found nil))
     (journelly-denote--map-lines-outside-blocks
      text
      (lambda (line)
-       (let ((pos 0)
-             (len (length line)))
-         (while (and (< pos len)
-                     (string-match journelly-denote--web-link-scan-regexp line pos))
-           (let ((mstart (match-beginning 0))
-                 (mend (match-end 0))
-                 (link-match (match-string 1 line))
-                 (delim-match (match-string 2 line)))
+       (let ((pos 0))
+         (while (string-match journelly-denote--web-link-scan-regexp line pos)
+           (let ((start (match-beginning 0))
+                 (end (match-end 0))
+                 (link (match-string 1 line))
+                 (raw-url (match-string 3 line)))
              (cond
-              (delim-match
-               (setq pos (or (journelly-denote--match-org-verbatim-end line mstart)
-                             mend)))
-              (link-match
-               (when (string-match
-                      "\\`\\[\\[\\(https?://\\(?:\\\\[][]\\|[^][\n]\\)+\\)\\]\\[\\([^]\n]+\\)\\]\\]\\'"
-                      link-match)
-                 (let* ((raw-url (match-string 1 link-match))
-                        (title (match-string 2 link-match))
-                        (url (replace-regexp-in-string "\\\\\\([][]\\)" "\\1" raw-url)))
-                   (unless (gethash url table)
-                     (puthash url title table))))
-               (setq pos mend))
-              (t
-               (setq pos mend))))))
+              ((match-beginning 2)
+               (setq end (or (journelly-denote--match-org-verbatim-end line start)
+                             end)))
+              (raw-url
+               (push (list (car (journelly-denote--split-url-trailing raw-url)))
+                     found))
+              ((and link
+                    (string-match
+                     "\\`\\[\\[\\(https?://\\(?:\\\\[][]\\|[^][\n]\\)+\\)\\]\\(?:\\[[^]\n]*\\]\\)?\\]\\'"
+                     link))
+               (push (cons (replace-regexp-in-string
+                            "\\\\\\([][]\\)" "\\1" (match-string 1 link))
+                           link)
+                     found)))
+             (setq pos end))))
        line))
-    table))
+    (nreverse found)))
+
+(defun journelly-denote--nth-link-of-url (url n occurrences)
+  "Return the LINK of occurrence N of URL in OCCURRENCES, or nil if bare."
+  (cdr (nth n (cl-remove url occurrences :key #'car :test-not #'equal))))
+
+(defun journelly-denote--extract-block-web-link-titles (block &optional expected)
+  "Return a hash table of `URL -> TITLE' from existing `[[url][title]]' in BLOCK.
+Ignores `:PROPERTIES:' drawers, verbatim spans, and code/example blocks.
+
+EXPECTED is the entry rendered from `Journelly.org' with no link conversion.
+Links that it has as explicit Org links do not give a title.  When BLOCK and
+EXPECTED hold a URL the same number of times, match them by position."
+  (cl-flet ((occurrences (entry)
+              (let ((parts (journelly-denote--block-drawer-parts entry)))
+                (journelly-denote--web-link-occurrences
+                 (if parts
+                     (concat (plist-get parts :heading) "\n"
+                             (plist-get parts :body))
+                   entry)))))
+    (let ((table (make-hash-table :test #'equal))
+          (seen (make-hash-table :test #'equal))
+          (found (occurrences block))
+          (wanted (and expected (occurrences expected))))
+      (pcase-dolist (`(,url . ,link) found)
+        (let ((n (gethash url seen 0)))
+          (puthash url (1+ n) seen)
+          (when (and link
+                     (string-match "\\]\\[\\([^]\n]+\\)\\]\\]\\'" link)
+                     (not (gethash url table))
+                     (not (if (= (cl-count url found :key #'car :test #'equal)
+                                 (cl-count url wanted :key #'car :test #'equal))
+                              (journelly-denote--nth-link-of-url url n wanted)
+                            (member (cons url link) wanted))))
+            (puthash url (match-string 1 link) table))))
+      table)))
 
 (defun journelly-denote--rewrite-web-links (body)
   "Convert bare Web Links in BODY into Org `[[url][title]]' links."
@@ -1057,11 +1086,14 @@ spaces on content lines."
 
 (defun journelly-denote--unwrap-bare-org-web-links (text bare-urls expected-text)
   "Unwrap Org `[[url][desc]]' links in TEXT only when URL is in BARE-URLS.
-Preserves explicit Org links that appear verbatim in EXPECTED-TEXT, as well as
-code/example blocks and verbatim spans."
+Preserves a link where EXPECTED-TEXT has an explicit Org link at the same
+occurrence of URL, as well as code/example blocks and verbatim spans."
   (if (null bare-urls)
       text
-    (journelly-denote--map-lines-outside-blocks
+    (let ((expected (and expected-text
+                         (journelly-denote--web-link-occurrences expected-text)))
+          (seen (make-hash-table :test #'equal)))
+      (journelly-denote--map-lines-outside-blocks
      text
      (lambda (line)
        (let ((pos 0)
@@ -1089,9 +1121,11 @@ code/example blocks and verbatim spans."
                         (let ((url (replace-regexp-in-string
                                     "\\\\\\([][]\\)" "\\1"
                                     (match-string 1 link-match))))
-                          (and (member url bare-urls)
-                               (not (and expected-text
-                                         (string-search link-match expected-text))))))
+                          (let ((n (gethash url seen 0)))
+                            (puthash url (1+ n) seen)
+                            (and (member url bare-urls)
+                                 (not (journelly-denote--nth-link-of-url
+                                       url n expected))))))
                    (push (replace-regexp-in-string
                           "\\\\\\([][]\\)" "\\1"
                           (match-string 1 link-match))
@@ -1099,11 +1133,14 @@ code/example blocks and verbatim spans."
                  (push link-match out))
                (setq pos mend))
               (t
+               (when-let* ((raw-url (match-string 3 line))
+                           (url (car (journelly-denote--split-url-trailing raw-url))))
+                 (puthash url (1+ (gethash url seen 0)) seen))
                (push (substring line mstart mend) out)
                (setq pos mend)))))
          (when (< pos len)
            (push (substring line pos) out))
-         (apply #'concat (nreverse out)))))))
+         (apply #'concat (nreverse out))))))))
 
 (defun journelly-denote--normalize-legacy-block (block &optional bare-urls expected-text)
   "Normalize Org entry BLOCK for hashless legacy comparison without HTTP.
@@ -1879,10 +1916,14 @@ at the first already-synced `:JOURNELLY_ID:' strictly older than that cutoff."
                             ((and stored-source stored-synced
                                   (string= stored-synced
                                            (journelly-denote--compute-synced-hash old-block)))
-                             (let* ((journelly-denote--entry-web-link-titles
-                                     (journelly-denote--extract-block-web-link-titles old-block))
-                                    (ares (journelly-denote--process-entry-assets
+                             (let* ((ares (journelly-denote--process-entry-assets
                                            entry source-dir attach-dir dry-run))
+                                    (journelly-denote--entry-web-link-titles
+                                     (journelly-denote--extract-block-web-link-titles
+                                      old-block
+                                      (let ((journelly-denote-convert-links nil))
+                                        (journelly-denote--format-entry-base
+                                         entry (plist-get ares :available)))))
                                     (formatted (journelly-denote-format-entry
                                                 entry (plist-get ares :available))))
                                (setq assets-copied (+ assets-copied (plist-get ares :copied))
